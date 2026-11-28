@@ -118,6 +118,9 @@ class TrendFollowingConfig(BaseModel):
     atr_period: int = Field(default=14, ge=2)
     atr_multiplier: float = Field(default=2.5, gt=0.0)
     trailing_stop_atr_multiplier: float = Field(default=4.0, gt=0.0)
+    trailing_stop_taper_steps: List[List[float]] = Field(
+        default_factory=lambda: [[2.5, 3.2], [5.0, 2.5]]
+    )
     risk_per_trade_pct: float = Field(default=2.5, gt=0.0, le=10.0)
     min_adx: float = Field(default=20.0, ge=0.0, le=100.0)
     require_macd_confirm: bool = True
@@ -129,6 +132,11 @@ class TrendFollowingConfig(BaseModel):
     def validate_ema_order(self) -> TrendFollowingConfig:
         if self.ema_fast >= self.ema_slow:
             raise ValueError(f"ema_fast ({self.ema_fast}) must be < ema_slow ({self.ema_slow})")
+        for step in self.trailing_stop_taper_steps:
+            if len(step) != 2 or step[0] <= 0 or step[1] <= 0:
+                raise ValueError(
+                    f"Each trailing_stop_taper_steps entry must be [mfe_atr > 0, trail_mult > 0], got {step}"
+                )
         return self
 
 

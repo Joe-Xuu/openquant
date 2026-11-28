@@ -151,12 +151,12 @@ class TestBacktestEngineInvariants:
         state = ts.update_state(state, sig, 1.0)
         assert state.direction == TrendDirection.SHORT and state.lowest_price == 1.0
 
-        # Price drops to 0.92 -> Chandelier trail ratchets below initial stop (1.025) to 0.96
+        # Price drops to 0.92 (8x ATR MFE >= 5x) -> S3 tapers trail to 2.5x ATR = 0.945
         adj = ts.evaluate(
             "DOGEUSDT", 0.92, 0.94, 0.97, -0.005, 0.01, state,
             capital=100.0, adx=25.0, macro_bearish=True,
         )
-        assert adj is not None and adj.metadata["new_trailing_stop"] == pytest.approx(0.96, rel=1e-4)
+        assert adj is not None and adj.metadata["new_trailing_stop"] == pytest.approx(0.945, rel=1e-4)
 
         # 2) Futures 1.5x backtest on bear crash preserves exact accounting conservation
         bars = _make_series([1.0] * 80 + [1.0 * (0.997 ** i) for i in range(320)])

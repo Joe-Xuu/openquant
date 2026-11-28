@@ -986,6 +986,15 @@ class OrderManager:
             qty = metadata.get("position_size", 0.0)
             if new_stop > 0 and qty > 0:
                 direction = metadata.get("direction", "LONG")
+                old_stop = metadata.get("old_trailing_stop", 0.0)
+                trail_mult = metadata.get("trail_multiplier")
+                mfe_atr = metadata.get("mfe_atr")
+                if trail_mult is not None and mfe_atr is not None:
+                    logger.info(
+                        f"Adaptive trailing stop: {signal.symbol} {direction} "
+                        f"{old_stop:.5f} -> {new_stop:.5f} "
+                        f"(trail={trail_mult:.2f}x ATR, MFE={mfe_atr:.2f}x ATR)"
+                    )
                 tracked = await self._place_trend_stop_order(
                     symbol=signal.symbol,
                     direction=direction,

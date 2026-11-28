@@ -82,6 +82,7 @@
             "atr_period": 14,
             "atr_multiplier": 2.5,
             "trailing_stop_atr_multiplier": 4.0,
+            "trailing_stop_taper_steps": [[2.5, 3.2], [5.0, 2.5]],
             "risk_per_trade_pct": 2.5,
             "min_adx": 20.0,
             "require_macd_confirm": true,

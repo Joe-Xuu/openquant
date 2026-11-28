@@ -226,6 +226,9 @@ class TradingSystem:
             atr_period=trend_cfg.atr_period,
             atr_multiplier=trend_cfg.atr_multiplier,
             trailing_stop_atr_multiplier=trend_cfg.trailing_stop_atr_multiplier,
+            trailing_stop_taper_steps=[
+                (s[0], s[1]) for s in trend_cfg.trailing_stop_taper_steps
+            ],
             risk_per_trade_pct=trend_cfg.risk_per_trade_pct,
             min_adx=trend_cfg.min_adx,
             require_macd_confirm=trend_cfg.require_macd_confirm,

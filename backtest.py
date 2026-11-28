@@ -92,9 +92,12 @@ class BacktestConfig:
     close_grid_on_macro_bear: bool = True
     macro_bear_exit_depth_pct: float = 6.0  # 0 = exit immediately on BEAR; >0 = only liquidate if close <= EMA200*(1-depth%)
     grid_lot_stop_loss_pct: float = 0.0  # Optional per-lot hard stop-loss % (0 = disabled)
-    # Trend v2 parameters (Chandelier trailing stop + ADX/MACD quality filters)
+    # Trend v2 parameters (Adaptive Chandelier trailing stop + ADX/MACD quality filters)
     trend_atr_mult: float = 2.5
     trend_trail_mult: float = 4.0
+    trend_trail_taper_steps: List[Tuple[float, float]] = field(
+        default_factory=lambda: [(2.5, 3.2), (5.0, 2.5)]
+    )
     trend_risk_pct: float = 2.5
     trend_min_adx: float = 20.0
     trend_require_macd: bool = True
@@ -337,6 +340,7 @@ class BacktestEngine:
             atr_period=14,
             atr_multiplier=config.trend_atr_mult,
             trailing_stop_atr_multiplier=config.trend_trail_mult,
+            trailing_stop_taper_steps=config.trend_trail_taper_steps,
             risk_per_trade_pct=config.trend_risk_pct,
             allow_short=config.allow_short,
             min_adx=config.trend_min_adx,
