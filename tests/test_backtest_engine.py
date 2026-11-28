@@ -171,3 +171,34 @@ class TestBacktestEngineInvariants:
         assert abs((cfg.initial_capital + trade_pnl) - rep.final_equity) < 0.05
         assert rep.total_return_pct > 0.0  # SHORT profits cleanly on sustained downtrend
 
+    def test_cont_mf4_backtest_accounting_and_toggle(self):
+        """Production BacktestEngine with ContMF4 enabled preserves exact cash+PnL conservation."""
+        # Sustained bull + choppy pullback + bear wave
+        prices = (
+            [1.0] * 60
+            + [1.0 * (1.004 ** i) for i in range(150)]
+            + [1.82 * (0.996 ** i) for i in range(150)]
+        )
+        bars = _make_series(prices)
+        for use_mf in (True, False):
+            cfg = BacktestConfig(
+                symbol="DOGEUSDT",
+                market="futures",
+                leverage=1.5,
+                allow_short=True,
+                fee_pct=0.05,
+                funding_rate_8h_pct=0.01,
+                initial_capital=1000.0,
+                warmup_candles=60,
+                trend_interval="5m",
+                use_macro_filter=False,
+                trend_use_multifactor_entry=use_mf,
+                trend_sl_cooldown_hours=6.0 if use_mf else 0.0,
+            )
+            eng = BacktestEngine(cfg)
+            rep = eng.run(bars, strategy_mode="dual_engine")
+            trade_pnl = sum(t.pnl for t in eng.trades)
+            assert abs((cfg.initial_capital + trade_pnl) - rep.final_equity) < 0.05
+            assert rep.final_equity > 0.0
+
+

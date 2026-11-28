@@ -82,6 +82,7 @@ class TrendState:
     entry_atr: float = 0.0
     highest_price: float = 0.0  # Peak favorable price since entry (LONG Chandelier stop)
     lowest_price: float = 0.0   # Trough favorable price since entry (SHORT Chandelier stop)
+    last_stop_loss_time: Optional[str] = None  # ISO timestamp of last hard stop-loss exit (cooldown)
 
     @property
     def is_active(self) -> bool:
@@ -102,22 +103,39 @@ class TrendState:
             "entry_atr": self.entry_atr,
             "highest_price": self.highest_price,
             "lowest_price": self.lowest_price,
+            "last_stop_loss_time": self.last_stop_loss_time,
         }
 
     @classmethod
-    def flat(cls, symbol: str) -> TrendState:
-        """Create a flat (no position) state for a symbol."""
-        return cls(symbol=symbol, direction=TrendDirection.FLAT)
+    def flat(cls, symbol: str, last_stop_loss_time: Optional[str] = None) -> TrendState:
+        """Create a flat (no position) state for a symbol, optionally preserving SL cooldown."""
+        return cls(
+            symbol=symbol,
+            direction=TrendDirection.FLAT,
+            last_stop_loss_time=last_stop_loss_time,
+        )
 
 
 # ---------------------------------------------------------------------------
 # TrendStrategy — The Trend Engine
 # ---------------------------------------------------------------------------
 
+def _clip01(value: float) -> float:
+    return 0.0 if value <= 0.0 else (1.0 if value >= 1.0 else value)
+
+
+def _parse_iso_utc(ts: str) -> datetime:
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 class TrendStrategy:
     """
-    Compute trend-following entry/exit signals with Chandelier trailing stops
-    and optional ADX / MACD / macro-trend quality filters.
+    Compute trend-following entry/exit signals with adaptive S3 Chandelier
+    trailing stops, ContMF4 multi-factor entry conviction sizing, and
+    stop-loss cooldown protection.
     """
 
     def __init__(
@@ -136,6 +154,12 @@ class TrendStrategy:
         require_macd_confirm: bool = True,
         exit_on_ema_cross: bool = False,
         trailing_stop_taper_steps: Optional[List[Tuple[float, float]]] = None,
+        use_multifactor_entry: bool = True,
+        mf_min_score: float = 0.30,
+        mf_full_score: float = 0.75,
+        mf_min_size_mult: float = 0.50,
+        mf_max_size_mult: float = 1.20,
+        stop_loss_cooldown_hours: float = 6.0,
     ):
         self.ema_fast = ema_fast
         self.ema_slow = ema_slow
@@ -162,6 +186,72 @@ class TrendStrategy:
         self.trailing_stop_taper_steps: List[Tuple[float, float]] = sorted(
             raw_steps, key=lambda pair: pair[0]
         )
+        # ContMF4 continuous multi-factor entry conviction sizing (validated across
+        # 18 asset-years IS + temporal OOS + unseen coins XRP/LINK + 305k 5m bars):
+        self.use_multifactor_entry = use_multifactor_entry
+        self.mf_min_score = mf_min_score
+        self.mf_full_score = mf_full_score
+        self.mf_min_size_mult = mf_min_size_mult
+        self.mf_max_size_mult = mf_max_size_mult
+        self.stop_loss_cooldown_hours = stop_loss_cooldown_hours
+
+    def compute_entry_conviction(
+        self,
+        direction: TrendDirection,
+        plus_di: float,
+        minus_di: float,
+        adx_slope: float,
+        rel_vol_blend: float,
+        choppiness: float,
+    ) -> Tuple[bool, float, float, Dict[str, float]]:
+        """
+        Evaluate the 4 equal-weighted orthogonal entry factors (ContMF4):
+          1. Directional Dominance: dir * (+DI - -DI) / (+DI + -DI)  (hard gate: > 0)
+          2. Trend Expansion Slope: ADX_t - ADX_{t-3}
+          3. Volume Participation:  0.5*(Vol/SMA24) + 0.5*(SMA3/SMA24)
+          4. Structural Anti-Chop:  100 - ChoppinessIndex(14)
+
+        Returns:
+            (passed, composite_score, size_multiplier, factor_scores)
+        """
+        di_sum = plus_di + minus_di
+        di_net = (plus_di - minus_di) / di_sum if di_sum > 0.0 else 0.0
+        di_dir = di_net if direction == TrendDirection.LONG else -di_net
+
+        s_di = _clip01((di_dir - 0.05) / 0.50)
+        s_slope = _clip01((adx_slope + 1.0) / 5.0)
+        s_vol = _clip01((rel_vol_blend - 0.70) / 1.10)
+        s_chop = _clip01(((100.0 - choppiness) - 35.0) / 30.0)
+        composite = 0.25 * (s_di + s_slope + s_vol + s_chop)
+
+        breakdown = {
+            "di_dir": round(di_dir, 4),
+            "s_di": round(s_di, 4),
+            "s_adx_slope": round(s_slope, 4),
+            "s_volume": round(s_vol, 4),
+            "s_anti_chop": round(s_chop, 4),
+        }
+
+        if di_dir <= 0.0 or composite < self.mf_min_score:
+            return False, composite, 0.0, breakdown
+
+        span = max(self.mf_full_score - self.mf_min_score, 1e-6)
+        ramp = _clip01((composite - self.mf_min_score) / span)
+        size_mult = self.mf_min_size_mult + (self.mf_max_size_mult - self.mf_min_size_mult) * ramp
+        return True, composite, size_mult, breakdown
+
+    def _is_in_sl_cooldown(
+        self, last_stop_loss_time: Optional[str], current_time: Optional[str]
+    ) -> bool:
+        if self.stop_loss_cooldown_hours <= 0.0 or not last_stop_loss_time:
+            return False
+        try:
+            sl_dt = _parse_iso_utc(last_stop_loss_time)
+            now_dt = _parse_iso_utc(current_time) if current_time else datetime.now(timezone.utc)
+        except ValueError:
+            return False
+        elapsed = (now_dt - sl_dt).total_seconds()
+        return 0.0 <= elapsed < (self.stop_loss_cooldown_hours * 3600.0)
 
     def _effective_trail_multiplier(
         self, state: TrendState, favorable_extreme: float, current_atr: float
@@ -208,6 +298,12 @@ class TrendStrategy:
         adx: Optional[float] = None,
         macro_bullish: Optional[bool] = None,
         macro_bearish: Optional[bool] = None,
+        plus_di: Optional[float] = None,
+        minus_di: Optional[float] = None,
+        adx_slope: Optional[float] = None,
+        rel_vol_blend: Optional[float] = None,
+        choppiness: Optional[float] = None,
+        current_time: Optional[str] = None,
     ) -> Optional[StrategySignal]:
         """
         Evaluate whether to enter, exit, or adjust a trend position.
@@ -232,6 +328,9 @@ class TrendStrategy:
         _entry_score = 0.85 if (ema_bullish == macd_bullish) else 0.70
 
         if not current_state.is_active:
+            # Post-stop-loss cooldown gate
+            if self._is_in_sl_cooldown(current_state.last_stop_loss_time, current_time):
+                return None
             # Quality gates for new entries
             if adx is not None and adx < self.min_adx:
                 return None
@@ -242,6 +341,11 @@ class TrendStrategy:
             return self._evaluate_entry(
                 symbol, current_price, atr, strong_bullish, strong_bearish,
                 ema_fast_val, ema_slow_val, macd_hist, capital, _entry_score,
+                plus_di=plus_di,
+                minus_di=minus_di,
+                adx_slope=adx_slope,
+                rel_vol_blend=rel_vol_blend,
+                choppiness=choppiness,
             )
         else:
             return self._evaluate_exit_or_adjust(
@@ -262,6 +366,11 @@ class TrendStrategy:
         macd_hist: float,
         capital: float,
         entry_score: float = 0.70,
+        plus_di: Optional[float] = None,
+        minus_di: Optional[float] = None,
+        adx_slope: Optional[float] = None,
+        rel_vol_blend: Optional[float] = None,
+        choppiness: Optional[float] = None,
     ) -> Optional[StrategySignal]:
         if strong_bullish:
             direction = TrendDirection.LONG
@@ -278,13 +387,38 @@ class TrendStrategy:
         if stop_distance_pct < 0.1:
             return None
 
+        # ContMF4 continuous multi-factor conviction gate & position sizing
+        size_mult = 1.0
+        mf_score: Optional[float] = None
+        mf_factors: Optional[Dict[str, float]] = None
+        if self.use_multifactor_entry and plus_di is not None and minus_di is not None:
+            passed, composite, size_mult, mf_factors = self.compute_entry_conviction(
+                direction=direction,
+                plus_di=plus_di,
+                minus_di=minus_di,
+                adx_slope=0.0 if adx_slope is None else adx_slope,
+                rel_vol_blend=1.0 if rel_vol_blend is None else rel_vol_blend,
+                choppiness=50.0 if choppiness is None else choppiness,
+            )
+            if not passed:
+                return None
+            mf_score = composite
+            entry_score = round(max(0.01, min(1.0, composite)), 4)
+
         risk_amount = capital * (self.risk_per_trade_pct / 100.0)
-        position_size = risk_amount / abs(price - stop_loss) if abs(price - stop_loss) > 0 else 0.0
+        raw_qty = risk_amount / abs(price - stop_loss) if abs(price - stop_loss) > 0 else 0.0
+        max_bucket_qty = capital / price if price > 0 else 0.0
+        if size_mult < 1.0:
+            # Scale down the effective (capped) position so low-conviction entries truly probe lighter
+            position_size = min(raw_qty, max_bucket_qty) * size_mult
+        else:
+            # Allow high-conviction boost up to the trend capital ceiling
+            position_size = min(raw_qty * size_mult, max_bucket_qty)
 
         if position_size <= 0:
             return None
 
-        return (
+        builder = (
             SignalBuilder(SignalAction.START_TREND, symbol, entry_score)
             .with_metadata("direction", direction.value)
             .with_metadata("entry_price", round(price, 8))
@@ -296,11 +430,16 @@ class TrendStrategy:
             .with_metadata("ema_slow", round(ema_slow_val, 8))
             .with_metadata("macd_hist", round(macd_hist, 8))
             .with_metadata("risk_per_trade_pct", self.risk_per_trade_pct)
-            .with_metadata("entry_reason", "ema_cross + macd_confirmation")
+            .with_metadata("mf_size_mult", round(size_mult, 4))
+            .with_metadata("entry_reason", "ema_cross + macd_confirmation + cont_mf4" if mf_score is not None else "ema_cross + macd_confirmation")
             .with_strategy(self.strategy_id)
             .with_ttl(30.0)
-            .build()
         )
+        if mf_score is not None:
+            builder = builder.with_metadata("mf_score", round(mf_score, 4))
+        if mf_factors is not None:
+            builder = builder.with_metadata("mf_factors", mf_factors)
+        return builder.build()
 
     def _evaluate_exit_or_adjust(
         self,
@@ -533,7 +672,13 @@ class TrendStrategy:
             )
 
         elif signal.action in (SignalAction.STOP_TREND, SignalAction.CLOSE_ALL):
-            return TrendState.flat(old_state.symbol)
+            exit_reason = signal.metadata.get("exit_reason", "")
+            sl_ts = (
+                fill_time
+                if exit_reason == "stop_loss_hit"
+                else old_state.last_stop_loss_time
+            )
+            return TrendState.flat(old_state.symbol, last_stop_loss_time=sl_ts)
 
         elif signal.action == SignalAction.MODIFY_POSITION:
             if signal.metadata.get("action_type") == "update_trailing_stop":
@@ -565,6 +710,7 @@ class TrendStrategy:
                     entry_atr=old_state.entry_atr,
                     highest_price=new_high,
                     lowest_price=new_low,
+                    last_stop_loss_time=old_state.last_stop_loss_time,
                 )
 
         return old_state

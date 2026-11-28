@@ -116,3 +116,74 @@ class TestComputeAll:
         assert bundle.atr > 0
         assert 0 <= bundle.rsi <= 100
         assert bundle.to_dict()
+
+    def test_choppiness_clean_trend_vs_sawtooth_and_causality(self):
+        from data.indicators import choppiness_series
+
+        # Monotonic clean uptrend -> low choppiness
+        trend_bars = [
+            {"open": 100 + i, "high": 101 + i, "low": 99.8 + i, "close": 100.9 + i, "volume": 100.0}
+            for i in range(40)
+        ]
+        # Alternating sawtooth chop -> high choppiness
+        chop_bars = [
+            {
+                "open": 100.0,
+                "high": 103.0 if i % 2 == 0 else 101.0,
+                "low": 99.0 if i % 2 == 0 else 97.0,
+                "close": 102.0 if i % 2 == 0 else 98.0,
+                "volume": 100.0,
+            }
+            for i in range(40)
+        ]
+        trend_chop = choppiness_series(trend_bars, period=14)
+        saw_chop = choppiness_series(chop_bars, period=14)
+        assert all(0.0 <= v <= 100.0 for v in trend_chop)
+        assert all(0.0 <= v <= 100.0 for v in saw_chop)
+        assert trend_chop[-1] < 45.0, f"Expected clean trend chop < 45, got {trend_chop[-1]}"
+        assert saw_chop[-1] > 55.0, f"Expected sawtooth chop > 55, got {saw_chop[-1]}"
+
+        # Strict causality: mutating future bars must not affect index 25
+        mutated = [dict(b) for b in trend_bars]
+        mutated[30]["high"] = 500.0
+        mutated[30]["low"] = 1.0
+        assert choppiness_series(mutated, period=14)[25] == trend_chop[25]
+
+    def test_relative_volume_blend_surge_zero_safety_and_causality(self):
+        from data.indicators import relative_volume_blend_series
+
+        bars = [
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 100.0}
+            for _ in range(30)
+        ]
+        flat_rvb = relative_volume_blend_series(bars, short_window=3, long_window=24)
+        assert abs(flat_rvb[-1] - 1.0) < 1e-6
+
+        # Spike volume on latest 3 bars -> blend > 1.5
+        spiked = [dict(b) for b in bars]
+        for k in range(27, 30):
+            spiked[k]["volume"] = 300.0
+        spiked_rvb = relative_volume_blend_series(spiked, short_window=3, long_window=24)
+        assert spiked_rvb[-1] > 1.5
+        # Strictly causal: bar 25 untouched by spike at 27..29
+        assert spiked_rvb[25] == flat_rvb[25]
+
+        # Zero-volume bars must not divide by zero
+        zero_bars = [dict(b, volume=0.0) for b in bars]
+        assert relative_volume_blend_series(zero_bars)[-1] == 1.0
+
+    def test_compute_all_and_compute_all_series_exact_parity(self):
+        from data.indicators import compute_all_series
+
+        ohlcv = make_ohlcv(80)
+        series = compute_all_series("DOGEUSDT", ohlcv)
+        for idx in (35, 50, 79):
+            scalar = compute_all("DOGEUSDT", ohlcv[:idx + 1])
+            s_bar = series[idx]
+            assert abs(scalar.adx - s_bar.adx) < 1e-9
+            assert abs(scalar.plus_di - s_bar.plus_di) < 1e-9
+            assert abs(scalar.minus_di - s_bar.minus_di) < 1e-9
+            assert abs(scalar.adx_slope - s_bar.adx_slope) < 1e-9
+            assert abs(scalar.choppiness - s_bar.choppiness) < 1e-9
+            assert abs(scalar.relative_volume_blend - s_bar.relative_volume_blend) < 1e-9
+

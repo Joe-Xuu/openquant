@@ -229,6 +229,12 @@ class TradingSystem:
             trailing_stop_taper_steps=[
                 (s[0], s[1]) for s in trend_cfg.trailing_stop_taper_steps
             ],
+            use_multifactor_entry=trend_cfg.use_multifactor_entry,
+            mf_min_score=trend_cfg.mf_min_score,
+            mf_full_score=trend_cfg.mf_full_score,
+            mf_min_size_mult=trend_cfg.mf_min_size_mult,
+            mf_max_size_mult=trend_cfg.mf_max_size_mult,
+            stop_loss_cooldown_hours=trend_cfg.stop_loss_cooldown_hours,
             risk_per_trade_pct=trend_cfg.risk_per_trade_pct,
             min_adx=trend_cfg.min_adx,
             require_macd_confirm=trend_cfg.require_macd_confirm,
@@ -274,6 +280,12 @@ class TradingSystem:
             f"  Market: {market_type} | Testnet: {use_testnet} | "
             f"Grid={self.primary_interval} ({self.grid_capital_pct*100:.0f}%) | "
             f"Trend={self.trend_interval} ({self.trend_capital_pct*100:.0f}%)"
+        )
+        logger.info(
+            f"  Trend Engine: ContMF4={'ON' if trend_cfg.use_multifactor_entry else 'OFF'} "
+            f"(floor={trend_cfg.mf_min_score:.2f}, size={trend_cfg.mf_min_size_mult:.2f}x..{trend_cfg.mf_max_size_mult:.2f}x) | "
+            f"SL_cooldown={trend_cfg.stop_loss_cooldown_hours:.1f}h | "
+            f"S3_taper={trend_cfg.trailing_stop_taper_steps}"
         )
 
         self.exchange_client = ExchangeClient(
@@ -417,14 +429,32 @@ class TradingSystem:
         """Called by OrderManager when an exchange-side trend_sl_* order executes."""
         old_state = self._trend_states.get(symbol)
         pnl_pct = 0.0
+        is_hard_sl = False
         if old_state and old_state.is_active and old_state.entry_price > 0:
             if old_state.direction.value == "SHORT":
                 pnl_pct = (old_state.entry_price - fill_price) / old_state.entry_price * 100.0
+                is_hard_sl = (
+                    old_state.trailing_stop_price <= 0
+                    or old_state.trailing_stop_price >= old_state.stop_loss_price
+                )
             else:
                 pnl_pct = (fill_price - old_state.entry_price) / old_state.entry_price * 100.0
+                is_hard_sl = old_state.trailing_stop_price <= old_state.stop_loss_price
             self.risk_guard.register_trade_result(pnl_pct)
-        self._trend_states[symbol] = TrendState.flat(symbol)
-        logger.info(f"Trend state reset to FLAT for {symbol} after exchange stop-loss @ {fill_price}")
+        sl_ts = (
+            datetime.now(timezone.utc).isoformat()
+            if is_hard_sl
+            else (old_state.last_stop_loss_time if old_state else None)
+        )
+        self._trend_states[symbol] = TrendState.flat(symbol, last_stop_loss_time=sl_ts)
+        cd_note = (
+            f" (SL cooldown armed: {self.trend_strategy.stop_loss_cooldown_hours:.1f}h)"
+            if is_hard_sl and self.trend_strategy.stop_loss_cooldown_hours > 0
+            else ""
+        )
+        logger.info(
+            f"Trend state reset to FLAT for {symbol} after exchange stop-loss @ {fill_price}{cd_note}"
+        )
         self.notifier.send_background(
             title=f"趋势止损成交 · {symbol}",
             body=(
@@ -1893,6 +1923,12 @@ class TradingSystem:
                         adx=t_ind.adx,
                         macro_bullish=macro_bull,
                         macro_bearish=macro_bear_gate,
+                        plus_di=t_ind.plus_di,
+                        minus_di=t_ind.minus_di,
+                        adx_slope=t_ind.adx_slope,
+                        rel_vol_blend=t_ind.relative_volume_blend,
+                        choppiness=t_ind.choppiness,
+                        current_time=datetime.now(timezone.utc).isoformat(),
                     )
                     if raw_trend is not None:
                         if (
@@ -1990,12 +2026,26 @@ class TradingSystem:
                 old_state = self._trend_states.get(signal.symbol, TrendState.flat(signal.symbol))
                 new_state = self.trend_strategy.update_state(old_state, signal, fill_price)
                 self._trend_states[signal.symbol] = new_state
+                mf_score = signal.metadata.get("mf_score")
+                mf_mult = signal.metadata.get("mf_size_mult", 1.0)
+                mf_line = (
+                    f"- 多因子置信度: `{mf_score:.2f}` (仓位系数 `{mf_mult:.2f}×`)\n"
+                    if mf_score is not None
+                    else ""
+                )
+                if mf_score is not None:
+                    logger.info(
+                        f"ContMF4 entry {new_state.direction.value} {signal.symbol}: "
+                        f"score={mf_score:.3f}, size_mult={mf_mult:.2f}x, "
+                        f"factors={signal.metadata.get('mf_factors', {})}"
+                    )
                 self.notifier.send_background(
                     title=f"趋势开仓 {new_state.direction.value} · {signal.symbol}",
                     body=(
                         f"- 入场价: `{fill_price:.5f}`\n"
                         f"- 止损价: `{new_state.stop_loss_price:.5f}`\n"
                         f"- 数量: `{new_state.position_size:.2f}`\n"
+                        f"{mf_line}"
                         f"- 当前净值: `${self._cached_live_equity:.2f}`"
                     ),
                     level="SUCCESS",
@@ -2009,7 +2059,10 @@ class TradingSystem:
                     )
 
             elif signal.action == SignalAction.STOP_TREND:
-                self._trend_states[signal.symbol] = TrendState.flat(signal.symbol)
+                old_state = self._trend_states.get(signal.symbol, TrendState.flat(signal.symbol))
+                self._trend_states[signal.symbol] = self.trend_strategy.update_state(
+                    old_state, signal, signal.metadata.get("exit_price", 0.0)
+                )
                 pnl = signal.metadata.get("pnl_pct", 0.0)
                 self.risk_guard.register_trade_result(pnl)
                 self.notifier.send_background(

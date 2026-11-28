@@ -92,12 +92,18 @@ class BacktestConfig:
     close_grid_on_macro_bear: bool = True
     macro_bear_exit_depth_pct: float = 6.0  # 0 = exit immediately on BEAR; >0 = only liquidate if close <= EMA200*(1-depth%)
     grid_lot_stop_loss_pct: float = 0.0  # Optional per-lot hard stop-loss % (0 = disabled)
-    # Trend v2 parameters (Adaptive Chandelier trailing stop + ADX/MACD quality filters)
+    # Trend v2 parameters (Adaptive Chandelier trailing stop + ContMF4 entry + ADX/MACD quality filters)
     trend_atr_mult: float = 2.5
     trend_trail_mult: float = 4.0
     trend_trail_taper_steps: List[Tuple[float, float]] = field(
         default_factory=lambda: [(2.5, 3.2), (5.0, 2.5)]
     )
+    trend_use_multifactor_entry: bool = True
+    trend_mf_min_score: float = 0.30
+    trend_mf_full_score: float = 0.75
+    trend_mf_min_size_mult: float = 0.50
+    trend_mf_max_size_mult: float = 1.20
+    trend_sl_cooldown_hours: float = 6.0
     trend_risk_pct: float = 2.5
     trend_min_adx: float = 20.0
     trend_require_macd: bool = True
@@ -341,6 +347,12 @@ class BacktestEngine:
             atr_multiplier=config.trend_atr_mult,
             trailing_stop_atr_multiplier=config.trend_trail_mult,
             trailing_stop_taper_steps=config.trend_trail_taper_steps,
+            use_multifactor_entry=config.trend_use_multifactor_entry,
+            mf_min_score=config.trend_mf_min_score,
+            mf_full_score=config.trend_mf_full_score,
+            mf_min_size_mult=config.trend_mf_min_size_mult,
+            mf_max_size_mult=config.trend_mf_max_size_mult,
+            stop_loss_cooldown_hours=config.trend_sl_cooldown_hours,
             risk_per_trade_pct=config.trend_risk_pct,
             allow_short=config.allow_short,
             min_adx=config.trend_min_adx,
@@ -908,6 +920,12 @@ class BacktestEngine:
             adx=t_ind.adx,
             macro_bullish=macro_bullish,
             macro_bearish=macro_bearish,
+            plus_di=t_ind.plus_di,
+            minus_di=t_ind.minus_di,
+            adx_slope=t_ind.adx_slope,
+            rel_vol_blend=t_ind.relative_volume_blend,
+            choppiness=t_ind.choppiness,
+            current_time=bar["timestamp"],
         )
         if sig is None:
             return
@@ -1075,7 +1093,12 @@ class BacktestEngine:
         ))
         self.risk_guard.register_trade_result(pnl)
         self.trend_pos = None
-        self._trend_state = TrendState.flat(self.cfg.symbol)
+        sl_ts = (
+            timestamp
+            if reason == "stop_loss_hit"
+            else self._trend_state.last_stop_loss_time
+        )
+        self._trend_state = TrendState.flat(self.cfg.symbol, last_stop_loss_time=sl_ts)
 
     def _liquidate_grid_lots(self, price: float, timestamp: str, reason: str, mode: str) -> None:
         fill_px = price * (1.0 - self.cfg.slippage_decimal)

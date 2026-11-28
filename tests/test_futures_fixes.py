@@ -623,3 +623,56 @@ class TestTradingSystemFuturesIntegration:
         assert snap_spot["symbols"][0]["grid_qty"] == 1000.0
         assert abs(snap_spot["symbols"][0]["unrealized_pnl_pct"] - 3.636) < 0.01
 
+    def test_exchange_hard_sl_fill_arms_cooldown_but_trailing_sl_does_not(self):
+        """_on_trend_stop_filled must arm SL cooldown on hard SL, not on ratcheted trailing SL."""
+        from main import TradingSystem
+        from strategy.trend_strategy import TrendDirection, TrendState, TrendStrategy
+
+        class _FakeNotifier:
+            def send_background(self, **kwargs):
+                pass
+
+        class _FakeRisk:
+            def __init__(self):
+                self.results = []
+
+            def register_trade_result(self, pnl):
+                self.results.append(pnl)
+
+        ts = TradingSystem.__new__(TradingSystem)
+        ts._cached_live_equity = 5000.0
+        ts.notifier = _FakeNotifier()
+        ts.risk_guard = _FakeRisk()
+        ts.trend_strategy = TrendStrategy(stop_loss_cooldown_hours=6.0, allow_short=True)
+
+        # Case 1: Hard SL on SHORT (trailing_stop >= stop_loss) -> arms last_stop_loss_time
+        ts._trend_states = {
+            "DOGEUSDT": TrendState(
+                symbol="DOGEUSDT",
+                direction=TrendDirection.SHORT,
+                entry_price=0.057,
+                position_size=1000.0,
+                stop_loss_price=0.0585,
+                trailing_stop_price=0.0595,  # wider than SL -> hard SL hit
+            )
+        }
+        ts._on_trend_stop_filled("DOGEUSDT", fill_price=0.0585, fill_qty=1000.0)
+        assert not ts._trend_states["DOGEUSDT"].is_active
+        assert ts._trend_states["DOGEUSDT"].last_stop_loss_time is not None
+
+        # Case 2: Ratcheted trailing stop on SHORT (0 < trailing_stop < stop_loss) -> NO cooldown
+        ts._trend_states = {
+            "DOGEUSDT": TrendState(
+                symbol="DOGEUSDT",
+                direction=TrendDirection.SHORT,
+                entry_price=0.057,
+                position_size=1000.0,
+                stop_loss_price=0.0585,
+                trailing_stop_price=0.0550,  # tighter than SL -> profitable trailing stop
+            )
+        }
+        ts._on_trend_stop_filled("DOGEUSDT", fill_price=0.0550, fill_qty=1000.0)
+        assert not ts._trend_states["DOGEUSDT"].is_active
+        assert ts._trend_states["DOGEUSDT"].last_stop_loss_time is None
+
+

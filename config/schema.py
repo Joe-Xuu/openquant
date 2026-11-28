@@ -121,6 +121,12 @@ class TrendFollowingConfig(BaseModel):
     trailing_stop_taper_steps: List[List[float]] = Field(
         default_factory=lambda: [[2.5, 3.2], [5.0, 2.5]]
     )
+    use_multifactor_entry: bool = True
+    mf_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
+    mf_full_score: float = Field(default=0.75, gt=0.0, le=1.0)
+    mf_min_size_mult: float = Field(default=0.50, gt=0.0, le=1.0)
+    mf_max_size_mult: float = Field(default=1.20, ge=0.5, le=2.0)
+    stop_loss_cooldown_hours: float = Field(default=6.0, ge=0.0, le=72.0)
     risk_per_trade_pct: float = Field(default=2.5, gt=0.0, le=10.0)
     min_adx: float = Field(default=20.0, ge=0.0, le=100.0)
     require_macd_confirm: bool = True
@@ -137,6 +143,14 @@ class TrendFollowingConfig(BaseModel):
                 raise ValueError(
                     f"Each trailing_stop_taper_steps entry must be [mfe_atr > 0, trail_mult > 0], got {step}"
                 )
+        if self.mf_min_score >= self.mf_full_score:
+            raise ValueError(
+                f"mf_min_score ({self.mf_min_score}) must be < mf_full_score ({self.mf_full_score})"
+            )
+        if self.mf_min_size_mult > self.mf_max_size_mult:
+            raise ValueError(
+                f"mf_min_size_mult ({self.mf_min_size_mult}) must be <= mf_max_size_mult ({self.mf_max_size_mult})"
+            )
         return self
 
 
