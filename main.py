@@ -441,6 +441,14 @@ class TradingSystem:
         pnl_pct = (pnl_usd / init_eq * 100.0) if init_eq > 0 else 0.0
         uptime = (time.time() - self._start_time) if self._start_time else 0.0
 
+        pos_by_sym = {
+            str(p.get("symbol", "")).upper(): p
+            for p in getattr(self, "_cached_futures_positions", [])
+        }
+        is_futures = self.app_config.exchange.market == "futures"
+        total_upnl_usd = 0.0
+        total_pos_cost = 0.0
+
         sym_rows = []
         for sym in self.app_config.trading.symbols:
             ts = self._trend_states.get(sym, TrendState.flat(sym))
@@ -456,6 +464,55 @@ class TradingSystem:
                 live_px = ws_px
             else:
                 live_px = self._last_prices.get(sym, 0.0) or ws_px
+
+            # Pending grid inventory unrealized PnL (Spot lots or Futures grid longs)
+            grid_qty = 0.0
+            grid_cost = 0.0
+            grid_upnl = 0.0
+            try:
+                pending_fills = self._ledger_get_pending_tp_fills(sym)
+                for f in pending_fills:
+                    bq = float(f.get("buy_qty", 0.0) or 0.0)
+                    bp = float(f.get("buy_price", 0.0) or 0.0)
+                    if bq > 0 and bp > 0:
+                        grid_qty += bq
+                        grid_cost += bq * bp
+                if grid_qty > 0 and live_px > 0:
+                    grid_upnl = grid_qty * live_px - grid_cost
+            except Exception:
+                pass
+
+            # Total symbol unrealized PnL (Futures live exchange pos; Spot grid + trend lots)
+            upnl_usd = 0.0
+            pos_cost = 0.0
+            if is_futures:
+                fpos = pos_by_sym.get(sym.upper())
+                if fpos is not None:
+                    amt = float(fpos.get("quantity", 0.0) or 0.0)
+                    ep = float(fpos.get("avg_entry_price", 0.0) or 0.0)
+                    if abs(amt) > 1e-12 and ep > 0:
+                        pos_cost = abs(amt) * ep
+                        if live_px > 0:
+                            upnl_usd = (live_px - ep) * amt
+                        else:
+                            upnl_usd = float(fpos.get("unrealized_pnl", 0.0) or 0.0)
+                elif ts.is_active and ts.entry_price > 0 and ts.position_size > 0 and live_px > 0:
+                    pos_cost = ts.entry_price * ts.position_size
+                    sign = 1.0 if ts.direction.value == "LONG" else -1.0
+                    upnl_usd = (live_px - ts.entry_price) * ts.position_size * sign
+            else:
+                upnl_usd = grid_upnl
+                pos_cost = grid_cost
+                if ts.is_active and ts.entry_price > 0 and ts.position_size > 0 and live_px > 0:
+                    t_cost = ts.entry_price * ts.position_size
+                    sign = 1.0 if ts.direction.value == "LONG" else -1.0
+                    upnl_usd += (live_px - ts.entry_price) * ts.position_size * sign
+                    pos_cost += t_cost
+
+            upnl_pct = (upnl_usd / pos_cost * 100.0) if pos_cost > 0 else 0.0
+            total_upnl_usd += upnl_usd
+            total_pos_cost += pos_cost
+
             sym_rows.append({
                 "symbol": sym,
                 "price": live_px,
@@ -466,6 +523,10 @@ class TradingSystem:
                 "trend_entry": ts.entry_price,
                 "trend_stop": eff_stop,
                 "trend_qty": ts.position_size,
+                "grid_qty": round(grid_qty, 6),
+                "grid_unrealized_pnl_usd": round(grid_upnl, 4),
+                "unrealized_pnl_usd": round(upnl_usd, 4),
+                "unrealized_pnl_pct": round(upnl_pct, 3),
                 "grid_active": sym in self._grid_configs,
                 "grid_paused": (
                     self._manual_paused
@@ -474,6 +535,9 @@ class TradingSystem:
                     or self._trend_paused_grid.get(sym, False)
                 ),
             })
+
+        total_upnl_pct = (total_upnl_usd / total_pos_cost * 100.0) if total_pos_cost > 0 else 0.0
+        wallet_balance = eq - total_upnl_usd if is_futures else eq
 
         recent_trades = []
         try:
@@ -509,6 +573,9 @@ class TradingSystem:
             "testnet": self.app_config.exchange.testnet,
             "leverage": self.app_config.trading.leverage,
             "equity": round(eq, 4),
+            "wallet_balance": round(wallet_balance, 4),
+            "unrealized_pnl_usd": round(total_upnl_usd, 4),
+            "unrealized_pnl_pct": round(total_upnl_pct, 3),
             "initial_equity": round(init_eq, 4),
             "pnl_usd": round(pnl_usd, 4),
             "pnl_pct": round(pnl_pct, 3),

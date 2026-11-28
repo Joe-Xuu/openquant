@@ -537,3 +537,89 @@ class TestTradingSystemFuturesIntegration:
         assert [s.action for s in dispatched] == [SignalAction.STOP_TREND, SignalAction.STOP_GRID]
         assert all(s.score == 1.0 and s.strategy_id == "WebControl" for s in dispatched)
         assert ts._trend_states["DOGEUSDT"].is_active is False
+
+    def test_monitor_snapshot_computes_unrealized_pnl_for_futures_and_spot(self):
+        from config.schema import AppConfig
+        from core.state_machine import TradingStateMachine
+        from main import TradingSystem
+
+        class _FakeData:
+            def __init__(self, px: float):
+                self._px = px
+            def get_latest_price_sync(self, sym):
+                return self._px
+            def get_data_age(self, sym):
+                return 1.0
+
+        class _FakeLedger:
+            def get_total_equity(self):
+                return 5000.0
+            def get_trade_history(self, limit=25):
+                return []
+            def get_equity_curve(self, limit=120):
+                return []
+
+        class _FakeNotifier:
+            enabled = False
+
+        class _FakeRisk:
+            def get_risk_summary(self):
+                return {"drawdown_pct": 0.0}
+
+        def _base_ts(market: str, px: float):
+            ts = object.__new__(TradingSystem)
+            ts.app_config = AppConfig.model_validate({
+                "exchange": {"market": market, "testnet": True},
+                "trading": {"symbols": ["DOGEUSDT"], "leverage": 1.5 if market == "futures" else 1.0},
+            })
+            ts.running = True
+            ts._manual_paused = False
+            ts._cached_live_equity = 5025.0
+            ts._initial_equity = 5000.0
+            ts._start_time = time.time() - 60
+            ts._tick_count = 3
+            ts._signal_count = 1
+            ts._trend_states = {}
+            ts._grid_configs = {}
+            ts._current_regime = {}
+            ts._macro_trend = {}
+            ts._macro_paused_grid = {}
+            ts._trend_paused_grid = {}
+            ts._short_macro_bearish = {}
+            ts._last_prices = {"DOGEUSDT": px}
+            ts._cached_futures_positions = []
+            ts.data_engine = _FakeData(px)
+            ts.ledger = _FakeLedger()
+            ts.notifier = _FakeNotifier()
+            ts.risk_guard = _FakeRisk()
+            ts.state_machine = TradingStateMachine()
+            ts._get_tunable_params = lambda: {}
+            ts._ledger_get_pending_tp_fills = lambda sym=None: []
+            return ts
+
+        # 1) Futures SHORT: -41,775 @ 0.05699, live=0.05626 -> +$30.49575 (+1.281%)
+        ts_fut = _base_ts("futures", 0.05626)
+        ts_fut._cached_futures_positions = [{
+            "symbol": "DOGEUSDT",
+            "quantity": -41775.0,
+            "avg_entry_price": 0.05699,
+            "current_price": 0.05626,
+            "unrealized_pnl": 30.49575,
+        }]
+        snap_fut = ts_fut._build_monitor_snapshot()
+        assert abs(snap_fut["unrealized_pnl_usd"] - 30.4958) < 0.01
+        assert abs(snap_fut["symbols"][0]["unrealized_pnl_usd"] - 30.4958) < 0.01
+        assert abs(snap_fut["symbols"][0]["unrealized_pnl_pct"] - 1.281) < 0.01
+        assert abs(snap_fut["wallet_balance"] - (5025.0 - 30.4958)) < 0.02
+
+        # 2) Spot grid holdings: 1000 DOGE bought @ 0.055, live=0.057 -> +$2.00 (+3.636%)
+        ts_spot = _base_ts("spot", 0.057)
+        ts_spot._ledger_get_pending_tp_fills = lambda sym=None: [
+            {"buy_qty": 1000.0, "buy_price": 0.055}
+        ]
+        snap_spot = ts_spot._build_monitor_snapshot()
+        assert abs(snap_spot["unrealized_pnl_usd"] - 2.0) < 0.001
+        assert abs(snap_spot["symbols"][0]["grid_unrealized_pnl_usd"] - 2.0) < 0.001
+        assert snap_spot["symbols"][0]["grid_qty"] == 1000.0
+        assert abs(snap_spot["symbols"][0]["unrealized_pnl_pct"] - 3.636) < 0.01
+

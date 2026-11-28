@@ -291,7 +291,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <thead>
             <tr>
               <th>币种</th><th>最新价</th><th>微观 Regime</th><th>1h 宏观</th><th>4h 做空允许</th>
-              <th>趋势方向</th><th class="num">开仓价</th><th class="num">追踪止损</th><th class="num">持仓量</th><th>网格状态</th>
+              <th>趋势方向</th><th class="num">开仓价</th><th class="num">追踪止损</th><th class="num">持仓量</th><th class="num">未实现盈亏</th><th>网格状态</th>
             </tr>
           </thead>
           <tbody id="symBody"></tbody>
@@ -730,20 +730,34 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const maxDaily = n(rk.daily_loss_pct_max ?? rk.max_daily_loss_pct, 5);
         const consLoss = n(rk.consecutive_losses);
         const pnlCls = n(d.pnl_usd) >= 0 ? "pos" : "neg";
+        const upnlUsd = n(d.unrealized_pnl_usd);
+        const upnlPct = n(d.unrealized_pnl_pct);
+        const upnlCls = upnlUsd > 0 ? "pos" : (upnlUsd < 0 ? "neg" : "");
+        const walletBal = n(d.wallet_balance, n(d.equity) - upnlUsd);
         const cbTxt = rk.circuit_breaker_triggered ? "已触发熔断" : "正常";
         document.getElementById("kpis").innerHTML = [
-          { l: "账户实时总净值", v: `$${n(d.equity).toFixed(2)}`, s: `初始 $${n(d.initial_equity).toFixed(2)}`, c: "" },
+          { l: "账户实时总净值", v: `$${n(d.equity).toFixed(2)}`, s: `钱包 $${walletBal.toFixed(2)} · 基准 $${n(d.initial_equity).toFixed(2)}`, c: "" },
+          { l: "当前持仓未实现盈亏", v: `${upnlUsd >= 0 ? "+" : ""}$${upnlUsd.toFixed(2)}`, s: `${upnlPct >= 0 ? "+" : ""}${upnlPct.toFixed(2)}% (未平仓浮盈)`, c: upnlCls },
           { l: "本次运行盈亏", v: `${n(d.pnl_usd) >= 0 ? "+" : ""}$${n(d.pnl_usd).toFixed(2)}`, s: `${n(d.pnl_pct) >= 0 ? "+" : ""}${n(d.pnl_pct).toFixed(2)}%`, c: pnlCls },
           { l: "当前回撤 / 上限", v: `${ddPct.toFixed(2)}%`, s: `上限 ${maxDd.toFixed(1)}%`, c: "warn-txt" },
           { l: "当前敞口 / 日亏上限", v: `${expPct.toFixed(1)}%`, s: `单日亏损上限 ${maxDaily.toFixed(1)}%`, c: "" },
-          { l: "风控熔断器", v: cbTxt, s: `连亏 ${consLoss} 笔`, c: rk.circuit_breaker_triggered ? "neg" : "pos" },
-          { l: "累计信号 / Ticks", v: `${n(d.signal_count)}`, s: `Ticks: ${n(d.tick_count)}`, c: "" },
+          { l: "风控熔断 / 信号", v: cbTxt, s: `连亏 ${consLoss} · Ticks ${n(d.tick_count)}`, c: rk.circuit_breaker_triggered ? "neg" : "pos" },
         ].map(k => `<div class="card"><div class="lbl">${k.l}</div><div class="val ${k.c}">${k.v}</div><div class="sub">${k.s}</div></div>`).join("");
 
         document.getElementById("tickInfo").textContent = `每 5 秒自动刷新`;
         document.getElementById("symBody").innerHTML = (d.symbols || []).map(s => {
           const mCls = s.macro_1h === "BULL" ? "green" : s.macro_1h === "BEAR" ? "red" : "amber";
           const dirCls = s.trend_direction === "LONG" ? "green" : s.trend_direction === "SHORT" ? "red" : "";
+          const sUpnl = n(s.unrealized_pnl_usd);
+          const sUpnlPct = n(s.unrealized_pnl_pct);
+          const hasPos = n(s.trend_qty) > 0 || n(s.grid_qty) > 0 || Math.abs(sUpnl) > 0.0001;
+          const sUpnlCls = sUpnl > 0 ? "pos" : (sUpnl < 0 ? "neg" : "");
+          const upnlHtml = hasPos
+            ? `<span class="${sUpnlCls}" style="font-weight:700">${sUpnl >= 0 ? "+" : ""}$${sUpnl.toFixed(2)} (${sUpnlPct >= 0 ? "+" : ""}${sUpnlPct.toFixed(2)}%)</span>`
+            : "—";
+          const qtyDisp = n(s.trend_qty) > 0
+            ? n(s.trend_qty).toFixed(2)
+            : (n(s.grid_qty) > 0 ? `${n(s.grid_qty).toFixed(2)} (网格)` : "—");
           return `
             <tr>
               <td style="font-weight:700">${s.symbol}</td>
@@ -754,11 +768,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <td><span class="pill ${dirCls}">${s.trend_direction}</span></td>
               <td class="num">${fmtPx(s.trend_entry)}</td>
               <td class="num">${fmtPx(s.trend_stop)}</td>
-              <td class="num">${s.trend_qty > 0 ? s.trend_qty.toFixed(2) : "—"}</td>
+              <td class="num">${qtyDisp}</td>
+              <td class="num">${upnlHtml}</td>
               <td>${s.grid_paused ? '<span class="pill amber">已暂停</span>' : (s.grid_active ? '<span class="pill green">运行中</span>' : '待部署')}</td>
             </tr>
           `;
-        }).join("") || `<tr><td colspan="10" style="color:var(--muted)">等待行情预热...</td></tr>`;
+        }).join("") || `<tr><td colspan="11" style="color:var(--muted)">等待行情预热...</td></tr>`;
 
         const logs = d.recent_logs || [];
         document.getElementById("logBox").textContent = logs.length ? logs.join("\n") : "暂无日志...";
