@@ -262,8 +262,22 @@ class TradingSystem:
 
         # --- Initialize Execution ---
         if use_futures:
-            api_key = os.getenv("BINANCE_FUTURES_API_KEY", "") or os.getenv("BINANCE_TESTNET_API_KEY", "")
-            api_secret = os.getenv("BINANCE_FUTURES_API_SECRET", "") or os.getenv("BINANCE_TESTNET_API_SECRET", "")
+            if use_testnet:
+                api_key = os.getenv("BINANCE_FUTURES_API_KEY", "") or os.getenv("BINANCE_TESTNET_API_KEY", "")
+                api_secret = os.getenv("BINANCE_FUTURES_API_SECRET", "") or os.getenv("BINANCE_TESTNET_API_SECRET", "")
+            else:
+                api_key = (
+                    os.getenv("BINANCE_API_KEY", "")
+                    or os.getenv("BINANCE_FUTURES_LIVE_API_KEY", "")
+                    or os.getenv("BINANCE_FUTURES_API_KEY", "")
+                    or exchange_cfg.api_key
+                )
+                api_secret = (
+                    os.getenv("BINANCE_API_SECRET", "")
+                    or os.getenv("BINANCE_FUTURES_LIVE_API_SECRET", "")
+                    or os.getenv("BINANCE_FUTURES_API_SECRET", "")
+                    or exchange_cfg.api_secret
+                )
         else:
             api_key = os.getenv(
                 "BINANCE_TESTNET_API_KEY" if use_testnet else "BINANCE_API_KEY", ""
@@ -1631,8 +1645,9 @@ class TradingSystem:
                     await self.exchange_client.set_margin_type(
                         sym, self.app_config.trading.margin_type
                     )
+                    import math
                     await self.exchange_client.set_leverage(
-                        sym, int(round(self.app_config.trading.leverage))
+                        sym, max(1, math.ceil(self.app_config.trading.leverage))
                     )
                     logger.info(
                         f"  Futures configured for {sym}: "
