@@ -291,7 +291,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <thead>
             <tr>
               <th>币种</th><th>最新价</th><th>微观 Regime</th><th>1h 宏观</th><th>4h 做空允许</th>
-              <th>趋势方向</th><th class="num">开仓价</th><th class="num">追踪止损</th><th class="num">持仓量</th><th class="num">未实现盈亏</th><th>网格状态</th>
+              <th>趋势方向</th><th class="num">开仓价</th><th class="num">追踪止损</th><th class="num">持仓量</th><th class="num">未实现盈亏</th><th>网格状态</th><th class="num">手动平仓</th>
             </tr>
           </thead>
           <tbody id="symBody"></tbody>
@@ -396,6 +396,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         showToast(res.message || "已执行紧急全平并暂停", true);
         refresh();
       } catch (e) { showToast("操作失败: " + e.message, false); }
+    }
+
+    async function manualClosePosition(symbol, direction, totalQty, price, pct) {
+      let targetPct = pct;
+      if (targetPct === null || targetPct === undefined) {
+        const raw = prompt(`请输入 ${symbol} (${direction}) 平仓比例 %（1 ~ 100）：`, "50");
+        if (raw === null) return;
+        targetPct = parseFloat(raw);
+        if (!Number.isFinite(targetPct) || targetPct <= 0 || targetPct > 100) {
+          showToast("请输入 1 ~ 100 之间的有效数字", false);
+          return;
+        }
+      }
+      const estQty = (Number(totalQty) * targetPct / 100).toFixed(2);
+      const estUsd = (Number(totalQty) * targetPct / 100 * Number(price)).toFixed(2);
+      const label = targetPct >= 99.9 ? "100% 全平" : `减仓 ${targetPct}%`;
+      const slNote = targetPct >= 99.9
+        ? "\n• 将撤销趋势止损单并恢复为空仓（网格按条件恢复）"
+        : "\n• 剩余仓位的交易所趋势止损单会自动按剩余数量同步更新";
+      if (!confirm(`确认市价手动平仓？\n${symbol} ${direction} · ${label}\n预计平仓: ~${estQty} (约 $${estUsd})${slNote}`)) return;
+      try {
+        const res = await postJson("/api/control", { action: "close_position", symbol, pct: targetPct });
+        showToast(res.message || "手动平仓已执行", true);
+        refresh();
+        refreshOrders(true);
+        refreshTrades();
+      } catch (e) { showToast("手动平仓失败: " + e.message, false); }
     }
 
     async function saveParams() {
@@ -755,9 +782,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const upnlHtml = hasPos
             ? `<span class="${sUpnlCls}" style="font-weight:700">${sUpnl >= 0 ? "+" : ""}$${sUpnl.toFixed(2)} (${sUpnlPct >= 0 ? "+" : ""}${sUpnlPct.toFixed(2)}%)</span>`
             : "—";
+          const qtyNum = n(s.trend_qty) > 0 ? n(s.trend_qty) : n(s.grid_qty);
           const qtyDisp = n(s.trend_qty) > 0
             ? n(s.trend_qty).toFixed(2)
             : (n(s.grid_qty) > 0 ? `${n(s.grid_qty).toFixed(2)} (网格)` : "—");
+          const posDir = n(s.trend_qty) > 0 ? s.trend_direction : "LONG";
+          const dis = canCtrl ? "" : "disabled";
+          const closeBtns = hasPos && qtyNum > 0
+            ? `<div style="display:inline-flex;gap:4px;justify-content:flex-end;flex-wrap:nowrap;">
+                <button class="btn amber" style="padding:3px 7px;font-size:11px;" ${dis} onclick="manualClosePosition('${s.symbol}','${posDir}',${qtyNum},${n(s.price)},25)">平25%</button>
+                <button class="btn amber" style="padding:3px 7px;font-size:11px;" ${dis} onclick="manualClosePosition('${s.symbol}','${posDir}',${qtyNum},${n(s.price)},50)">平50%</button>
+                <button class="btn red" style="padding:3px 7px;font-size:11px;" ${dis} onclick="manualClosePosition('${s.symbol}','${posDir}',${qtyNum},${n(s.price)},100)">全平</button>
+                <button class="btn" style="padding:3px 7px;font-size:11px;" ${dis} onclick="manualClosePosition('${s.symbol}','${posDir}',${qtyNum},${n(s.price)},null)">自定%</button>
+              </div>`
+            : `<span style="color:var(--muted)">—</span>`;
           return `
             <tr>
               <td style="font-weight:700">${s.symbol}</td>
@@ -771,9 +809,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <td class="num">${qtyDisp}</td>
               <td class="num">${upnlHtml}</td>
               <td>${s.grid_paused ? '<span class="pill amber">已暂停</span>' : (s.grid_active ? '<span class="pill green">运行中</span>' : '待部署')}</td>
+              <td class="num">${closeBtns}</td>
             </tr>
           `;
-        }).join("") || `<tr><td colspan="11" style="color:var(--muted)">等待行情预热...</td></tr>`;
+        }).join("") || `<tr><td colspan="12" style="color:var(--muted)">等待行情预热...</td></tr>`;
 
         const logs = d.recent_logs || [];
         document.getElementById("logBox").textContent = logs.length ? logs.join("\n") : "暂无日志...";

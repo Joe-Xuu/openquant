@@ -675,4 +675,395 @@ class TestTradingSystemFuturesIntegration:
         assert not ts._trend_states["DOGEUSDT"].is_active
         assert ts._trend_states["DOGEUSDT"].last_stop_loss_time is None
 
+    @pytest.mark.asyncio
+    async def test_manual_close_futures_partial_resizes_sl(self):
+        """
+        50% manual close of an active Futures SHORT must:
+          1) cancel existing trend_sl_* orders,
+          2) submit reduceOnly BUY MARKET for half qty with trend_manual_* cid,
+          3) shrink TrendState.position_size to exact remaining qty,
+          4) re-arm a fresh STOP_MARKET reduceOnly stop-loss for remaining qty.
+        """
+        from config.schema import AppConfig
+        from main import TradingSystem
+
+        class _FakeNotifier:
+            def __init__(self):
+                self.msgs = []
+
+            def send_background(self, **kwargs):
+                self.msgs.append(kwargs)
+
+        client = _FuturesMockClient(long_pos=0.0)
+        client._ticker_price = 0.0560
+        pos_state = {"amt": -40000.0}
+
+        async def fake_positions(symbol=None):
+            if abs(pos_state["amt"]) <= 1e-12:
+                return []
+            return [{
+                "symbol": "DOGEUSDT",
+                "positionAmt": str(pos_state["amt"]),
+                "entryPrice": "0.0570",
+                "markPrice": "0.0560",
+                "unRealizedProfit": str((0.0570 - 0.0560) * abs(pos_state["amt"])),
+            }]
+
+        orig_place = client.place_order
+
+        async def tracking_place(req: OrderRequest):
+            if req.order_type == "MARKET" and req.side == "BUY":
+                pos_state["amt"] += req.quantity
+            return await orig_place(req)
+
+        client.get_futures_positions = fake_positions
+        client.place_order = tracking_place
+        client._open_orders = [{
+            "symbol": "DOGEUSDT",
+            "orderId": "9001",
+            "clientOrderId": "trend_sl_old123",
+            "side": "BUY",
+            "type": "STOP_MARKET",
+            "price": "0.05766",
+            "origQty": "40000",
+        }]
+        cancelled = []
+
+        async def fake_cancel(symbol, **kw):
+            cancelled.append((symbol, kw))
+            client._open_orders = []
+            return {"status": "CANCELED"}
+
+        client.cancel_order = fake_cancel
+
+        mgr, _ = _build_futures_mgr(client)
+
+        ts = object.__new__(TradingSystem)
+        ts.app_config = AppConfig.model_validate({
+            "exchange": {"market": "futures", "testnet": True},
+            "trading": {"symbols": ["DOGEUSDT"], "leverage": 1.5},
+            "strategy": {"trend_following": {"allow_short": True}},
+        })
+        ts.exchange_client = client
+        ts.order_manager = mgr
+        ts.notifier = _FakeNotifier()
+        ts._last_prices = {"DOGEUSDT": 0.0560}
+        ts._cached_live_equity = 5040.0
+        ts._open_orders_cache_ts = 999.0
+        ts._trend_states = {
+            "DOGEUSDT": TrendState(
+                symbol="DOGEUSDT",
+                direction=TrendDirection.SHORT,
+                entry_price=0.0570,
+                position_size=40000.0,
+                stop_loss_price=0.0585,
+                trailing_stop_price=0.05766,
+            )
+        }
+
+        async def noop_equity():
+            return 5040.0
+
+        ts._get_equity_async = noop_equity
+
+        res = await ts._handle_web_control("close_position", {"symbol": "DOGEUSDT", "pct": 50})
+        assert res["ok"] is True
+        assert res["direction"] == "SHORT"
+        assert res["closed_qty"] == 20000.0
+        assert res["remaining_qty"] == 20000.0
+        assert abs(res["est_pnl_usd"] - 20.0) < 0.05
+        assert abs(res["new_stop_loss"] - 0.05766) < 1e-6
+        assert ts._open_orders_cache_ts == 0.0
+
+        # Old trend_sl_ was cancelled
+        assert len(cancelled) == 1
+
+        # Placed 2 orders: (1) reduceOnly BUY MARKET 20000, (2) reduceOnly STOP_MARKET 20000 @ 0.05766
+        assert len(client.placed_orders) == 2
+        mkt, sl = client.placed_orders
+        assert mkt.order_type == "MARKET"
+        assert mkt.side == "BUY"
+        assert mkt.reduce_only is True
+        assert mkt.quantity == 20000.0
+        assert (mkt.client_order_id or "").startswith("trend_manual_")
+
+        assert sl.order_type == "STOP_MARKET"
+        assert sl.side == "BUY"
+        assert sl.reduce_only is True
+        assert sl.quantity == 20000.0
+        assert abs(sl.stop_price - 0.05766) < 1e-6
+        assert (sl.client_order_id or "").startswith("trend_sl_")
+
+        # Local TrendState updated cleanly
+        assert ts._trend_states["DOGEUSDT"].is_active is True
+        assert ts._trend_states["DOGEUSDT"].position_size == 20000.0
+        assert len(ts.notifier.msgs) == 1
+
+    @pytest.mark.asyncio
+    async def test_manual_close_futures_full_dust_promotion_and_validation(self):
+        """
+        Verify:
+          - 100% full close resets TrendState to FLAT without arming SL cooldown and does not re-arm SL.
+          - Dust protection promotes partial close to 100% when leftover < minNotional.
+          - Partial close whose closed portion < minNotional is rejected with ValueError.
+          - Invalid pct or unconfigured symbol raises ValueError.
+          - Full Futures LONG close settles stale pending grid_fills.
+        """
+        from config.schema import AppConfig
+        from main import TradingSystem
+
+        class _FakeNotifier:
+            def send_background(self, **kwargs):
+                pass
+
+        def _make_ts(pos_amt: float, direction: TrendDirection):
+            client = _FuturesMockClient(long_pos=0.0)
+            client._ticker_price = 0.0560
+
+            async def fake_positions(symbol=None):
+                return [{
+                    "symbol": "DOGEUSDT",
+                    "positionAmt": str(pos_amt),
+                    "entryPrice": "0.0570",
+                    "markPrice": "0.0560",
+                    "unRealizedProfit": "0.0",
+                }]
+
+            client.get_futures_positions = fake_positions
+            mgr, grid_fills = _build_futures_mgr(client)
+
+            ts = object.__new__(TradingSystem)
+            ts.app_config = AppConfig.model_validate({
+                "exchange": {"market": "futures", "testnet": True},
+                "trading": {"symbols": ["DOGEUSDT"], "leverage": 1.5},
+            })
+            ts.exchange_client = client
+            ts.order_manager = mgr
+            ts.notifier = _FakeNotifier()
+            ts._last_prices = {"DOGEUSDT": 0.0560}
+            ts._cached_live_equity = 5000.0
+            ts._open_orders_cache_ts = 100.0
+            ts._trend_states = {
+                "DOGEUSDT": TrendState(
+                    symbol="DOGEUSDT",
+                    direction=direction,
+                    entry_price=0.0570,
+                    position_size=abs(pos_amt),
+                    stop_loss_price=0.0585 if direction == TrendDirection.SHORT else 0.0550,
+                    trailing_stop_price=0.0585 if direction == TrendDirection.SHORT else 0.0550,
+                )
+            }
+
+            async def noop_equity():
+                return 5000.0
+
+            ts._get_equity_async = noop_equity
+            return ts, client, grid_fills
+
+        # 1) Validation failures
+        ts_val, client_val, _ = _make_ts(-1000.0, TrendDirection.SHORT)
+        for bad in (
+            {"symbol": "XYZUSDT", "pct": 50},
+            {"symbol": "DOGEUSDT", "pct": 0},
+            {"symbol": "DOGEUSDT", "pct": -10},
+            {"symbol": "DOGEUSDT", "pct": 120},
+            {"symbol": "DOGEUSDT", "pct": "abc"},
+        ):
+            with pytest.raises(ValueError):
+                await ts_val._handle_web_control("close_position", bad)
+        assert client_val.placed_orders == []
+
+        # 2) Close amount below min_notional ($1.00 for default DOGEUSDT): 100 * 10% = 10 DOGE = $0.56
+        ts_small, client_small, _ = _make_ts(-100.0, TrendDirection.SHORT)
+        with pytest.raises(ValueError, match="最小下单额"):
+            await ts_small._handle_web_control("close_position", {"symbol": "DOGEUSDT", "pct": 10})
+        assert client_small.placed_orders == []
+
+        # 3) Dust promotion: 100 DOGE ($5.60) at 90% leaves 10 DOGE ($0.56 < $1.00) -> promotes to 100% full close
+        ts_dust, client_dust, _ = _make_ts(-100.0, TrendDirection.SHORT)
+        res_dust = await ts_dust._handle_web_control("close_position", {"symbol": "DOGEUSDT", "pct": 90})
+        assert res_dust["closed_qty"] == 100.0
+        assert res_dust["remaining_qty"] == 0.0
+        assert len(client_dust.placed_orders) == 1  # market close only, NO new SL
+        assert ts_dust._trend_states["DOGEUSDT"].is_active is False
+        assert ts_dust._trend_states["DOGEUSDT"].last_stop_loss_time is None
+
+        # 4) Full close of Futures LONG settles pending grid_fills
+        ts_long, client_long, grid_fills = _make_ts(2000.0, TrendDirection.LONG)
+        grid_fills["g1"] = {
+            "trade_id": "g1", "symbol": "DOGEUSDT", "exchange_order_id": "b1",
+            "buy_price": 0.056, "buy_qty": 1000.0, "buy_time": "2026-11-28T00:00:00+00:00",
+            "sell_price": 0.057, "sell_placed": False, "sell_filled": False,
+            "sell_order_id": None, "sell_client_order_id": None,
+        }
+        res_long = await ts_long._handle_web_control("close_position", {"symbol": "DOGEUSDT", "pct": 100})
+        assert res_long["direction"] == "LONG"
+        assert res_long["remaining_qty"] == 0.0
+        assert client_long.placed_orders[0].side == "SELL"
+        assert client_long.placed_orders[0].reduce_only is True
+        assert grid_fills["g1"]["sell_filled"] is True
+
+    @pytest.mark.asyncio
+    async def test_manual_close_spot_partial_and_full(self):
+        """Spot manual close sells base balance via MARKET SELL and re-arms/clears TrendState."""
+        from config.schema import AppConfig
+        from main import TradingSystem
+
+        client = _FuturesMockClient(long_pos=0.0)
+        client.market = "spot"
+        client._ticker_price = 0.0600
+        spot_bal = {"free": 1000.0}
+
+        async def fake_balances():
+            return [BalanceInfo(asset="DOGE", free=spot_bal["free"], locked=0.0)]
+
+        async def fake_asset_bal(asset):
+            return BalanceInfo(asset=asset.upper(), free=spot_bal["free"], locked=0.0)
+
+        orig_place = client.place_order
+
+        async def spot_place(req: OrderRequest):
+            if req.order_type == "MARKET" and req.side == "SELL":
+                spot_bal["free"] = max(0.0, spot_bal["free"] - req.quantity)
+            return await orig_place(req)
+
+        client.get_balances = fake_balances
+        client.get_asset_balance = fake_asset_bal
+        client.place_order = spot_place
+
+        mgr, _ = _build_futures_mgr(client)
+        ts = object.__new__(TradingSystem)
+        ts.app_config = AppConfig.model_validate({
+            "exchange": {"market": "spot", "testnet": True},
+            "trading": {"symbols": ["DOGEUSDT"]},
+        })
+        ts.exchange_client = client
+        ts.order_manager = mgr
+        ts._last_prices = {"DOGEUSDT": 0.0600}
+        ts._open_orders_cache_ts = 100.0
+        ts._trend_states = {
+            "DOGEUSDT": TrendState(
+                symbol="DOGEUSDT",
+                direction=TrendDirection.LONG,
+                entry_price=0.0550,
+                position_size=1000.0,
+                stop_loss_price=0.0520,
+                trailing_stop_price=0.0540,
+            )
+        }
+
+        # 50% Spot partial sell -> sells 500, shrinks trend_state to 500, re-arms STOP_LOSS_LIMIT
+        res1 = await ts._handle_web_control("close_position", {"symbol": "DOGEUSDT", "pct": 50})
+        assert res1["ok"] is True
+        assert res1["closed_qty"] == 500.0
+        assert res1["remaining_qty"] == 500.0
+        assert client.placed_orders[0].order_type == "MARKET"
+        assert client.placed_orders[0].side == "SELL"
+        assert client.placed_orders[0].reduce_only is False
+        assert client.placed_orders[1].order_type == "STOP_LOSS_LIMIT"
+        assert client.placed_orders[1].quantity == 500.0
+        assert ts._trend_states["DOGEUSDT"].position_size == 500.0
+
+        # 100% Spot full sell -> resets to FLAT
+        res2 = await ts._handle_web_control("close_position", {"symbol": "DOGEUSDT", "pct": 100})
+        assert res2["closed_qty"] == 500.0
+        assert res2["remaining_qty"] == 0.0
+        assert ts._trend_states["DOGEUSDT"].is_active is False
+
+    @pytest.mark.asyncio
+    async def test_reconcile_futures_ghost_positions_self_heal_grace_and_partial_sync(self):
+        """
+        Verify _reconcile_futures_ghost_positions:
+          1) Respects 30s grace period for brand-new entries.
+          2) Self-heals ghost SHORT when exchange positionAmt == 0 (cancels trend_sl_, resets to FLAT).
+          3) Syncs local position_size downward when externally partially closed on Binance App.
+        """
+        from datetime import datetime, timedelta, timezone
+        from config.schema import AppConfig
+        from main import TradingSystem
+        from strategy.trend_strategy import TrendStrategy
+
+        class _FakeNotifier:
+            def send_background(self, **kwargs):
+                pass
+
+        class _FakeRisk:
+            def __init__(self):
+                self.results = []
+
+            def register_trade_result(self, pnl):
+                self.results.append(pnl)
+
+        client = _FuturesMockClient(long_pos=0.0)
+        client._open_orders = [{
+            "symbol": "DOGEUSDT",
+            "orderId": "8801",
+            "clientOrderId": "trend_sl_stale",
+            "side": "BUY",
+            "type": "STOP_MARKET",
+            "price": "0.0585",
+            "origQty": "40000",
+        }]
+        cancelled = []
+
+        async def fake_cancel(symbol, **kw):
+            cancelled.append((symbol, kw))
+            client._open_orders = []
+            return {"status": "CANCELED"}
+
+        client.cancel_order = fake_cancel
+        mgr, _ = _build_futures_mgr(client)
+
+        ts = object.__new__(TradingSystem)
+        ts.app_config = AppConfig.model_validate({
+            "exchange": {"market": "futures", "testnet": True},
+            "trading": {"symbols": ["DOGEUSDT"], "leverage": 1.5},
+        })
+        ts.exchange_client = client
+        ts.order_manager = mgr
+        ts.notifier = _FakeNotifier()
+        ts.risk_guard = _FakeRisk()
+        ts.trend_strategy = TrendStrategy(stop_loss_cooldown_hours=6.0, allow_short=True)
+        ts._cached_live_equity = 5000.0
+        ts._last_prices = {"DOGEUSDT": 0.0565}
+        ts._open_orders_cache_ts = 999.0
+
+        # Case 1: Brand-new entry (< 30s ago) -> protected by grace period even if live_pos is empty
+        recent_iso = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        ts._trend_states = {
+            "DOGEUSDT": TrendState(
+                symbol="DOGEUSDT",
+                direction=TrendDirection.SHORT,
+                entry_price=0.0570,
+                entry_time=recent_iso,
+                position_size=40000.0,
+                stop_loss_price=0.0585,
+                trailing_stop_price=0.05766,
+            )
+        }
+        await ts._reconcile_futures_ghost_positions(live_pos=[])
+        assert ts._trend_states["DOGEUSDT"].is_active is True
+        assert cancelled == []
+
+        # Case 2: External partial reduction (> 30s old, exchange shows -15000 vs local 40000) -> sync qty
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        ts._trend_states["DOGEUSDT"].entry_time = old_iso
+        await ts._reconcile_futures_ghost_positions(live_pos=[{
+            "symbol": "DOGEUSDT",
+            "quantity": -15000.0,
+            "avg_entry_price": 0.0570,
+            "current_price": 0.0565,
+            "unrealized_pnl": 7.5,
+        }])
+        assert ts._trend_states["DOGEUSDT"].is_active is True
+        assert ts._trend_states["DOGEUSDT"].position_size == 15000.0
+        assert cancelled == []
+
+        # Case 3: Exchange position gone (0) on > 30s old SHORT -> self-heal to FLAT & cancel stale trend_sl_
+        await ts._reconcile_futures_ghost_positions(live_pos=[])
+        assert ts._trend_states["DOGEUSDT"].is_active is False
+        assert len(cancelled) == 1
+        assert ts._open_orders_cache_ts == 0.0
+
+
 

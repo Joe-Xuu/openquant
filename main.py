@@ -34,6 +34,7 @@ import os
 import signal
 import sys
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,7 +75,7 @@ from strategy.regime_detector import (
 from risk.risk_guard import RiskGuard, RiskVerdict, Verdict
 
 # --- Execution ---
-from execution.exchange_client import ExchangeClient
+from execution.exchange_client import ExchangeClient, OrderRequest
 from execution.order_manager import OrderManager, GRID_BUY_PREFIXES
 
 # ---------------------------------------------------------------------------
@@ -397,6 +398,7 @@ class TradingSystem:
                             })
                     self._cached_futures_positions = live_pos
                     self._futures_positions_synced = True
+                    await self._reconcile_futures_ghost_positions(live_pos)
                 except Exception:
                     pass
                 equity = usdt_total + unrealized
@@ -465,6 +467,71 @@ class TradingSystem:
             ),
             level="SUCCESS" if pnl_pct >= 0 else "WARN",
         )
+
+    async def _reconcile_futures_ghost_positions(
+        self, live_pos: List[Dict[str, Any]]
+    ) -> None:
+        """
+        Self-heal local Futures TrendState against authoritative exchange positions.
+
+        Handles two real-world mainnet cases:
+          1. Exchange-side Algo STOP_MARKET filled (or user closed manually on Binance App)
+             without a matching WS `trend_sl_` clientOrderId event -> reset to FLAT,
+             cancel any stale `trend_sl_` orders, arm SL cooldown if hard stop, unfreeze Grid.
+          2. User partially closed externally on Binance App -> shrink local `position_size`
+             to match the true remaining exchange quantity.
+        """
+        if self.app_config.exchange.market != "futures":
+            return
+        pos_by_sym = {p["symbol"]: p for p in live_pos}
+        now_dt = datetime.now(timezone.utc)
+
+        for sym in self.app_config.trading.symbols:
+            ts = self._trend_states.get(sym)
+            if ts is None or not ts.is_active:
+                continue
+
+            # Grace period (30s) for brand-new entries before REST positionRisk reflects them
+            if ts.entry_time:
+                try:
+                    entry_dt = datetime.fromisoformat(ts.entry_time)
+                    if entry_dt.tzinfo is None:
+                        entry_dt = entry_dt.replace(tzinfo=timezone.utc)
+                    if (now_dt - entry_dt).total_seconds() < 30.0:
+                        continue
+                except ValueError:
+                    pass
+
+            p = pos_by_sym.get(sym.upper())
+            amt = float(p["quantity"]) if p else 0.0
+            is_short = ts.direction == TrendDirection.SHORT
+            gone = (amt >= -1e-12) if is_short else (amt <= 1e-12)
+
+            if gone:
+                est_px = (
+                    self._last_prices.get(sym, 0.0)
+                    or (ts.trailing_stop_price if ts.trailing_stop_price > 0 else ts.stop_loss_price)
+                    or ts.entry_price
+                )
+                logger.warning(
+                    f"Self-healing ghost Futures {ts.direction.value} for {sym}: "
+                    f"local qty={ts.position_size:.2f} but exchange positionAmt={amt:.4f}. "
+                    f"Resetting to FLAT and cancelling stale trend_sl_ orders."
+                )
+                try:
+                    await self.order_manager._cancel_orders_by_prefix(sym, ("trend_sl_",))
+                except Exception as e:
+                    logger.warning(f"Ghost cleanup cancel trend_sl_ failed for {sym}: {e}")
+                self._on_trend_stop_filled(sym, est_px, ts.position_size)
+                self._open_orders_cache_ts = 0.0
+            else:
+                live_abs = abs(amt)
+                if ts.position_size > 0 and live_abs < ts.position_size * 0.99:
+                    logger.warning(
+                        f"External partial reduction detected for {sym} {ts.direction.value}: "
+                        f"syncing local trend qty {ts.position_size:.2f} -> {live_abs:.2f}"
+                    )
+                    ts.position_size = live_abs
 
     def _build_monitor_snapshot(self) -> Dict:
         """Build a JSON-serializable live status snapshot for MonitorWebServer."""
@@ -738,7 +805,257 @@ class TradingSystem:
             )
             return {"ok": True, "paused": True, "message": "已执行紧急撤单全平，系统进入暂停状态"}
 
+        if action == "close_position":
+            return await self._handle_manual_close_position(payload)
+
         raise ValueError(f"Unknown control action: {action}")
+
+    async def _handle_manual_close_position(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Manually close a percentage (1..100%) of a symbol's live position from the Web UI.
+
+        Futures safety guarantees:
+          - Queries live exchange position directly (never relies on stale cache).
+          - Uses `reduce_only=True` market order with `trend_manual_*` clientOrderId.
+          - Promotes to 100% full close if remaining quantity would fall below exchange minNotional.
+          - On partial close: immediately cancels old `trend_sl_*` and re-arms a fresh
+            `trend_sl_*` algo stop-loss for the exact remaining quantity.
+          - On full close: cancels `trend_sl_*` and resets TrendState to FLAT so Grid can resume.
+        """
+        sym = str(payload.get("symbol", "")).upper().strip()
+        allowed_syms = {s.upper() for s in self.app_config.trading.symbols}
+        if not sym or sym not in allowed_syms:
+            raise ValueError(f"无效或未配置的币种: {sym}")
+
+        try:
+            pct = float(payload.get("pct", 100.0))
+        except (TypeError, ValueError):
+            raise ValueError("平仓比例 pct 必须是有效数字 (1 ~ 100)")
+        if pct <= 0.0 or pct > 100.0:
+            raise ValueError(f"平仓比例必须在 (0, 100] 之间，收到: {pct}")
+
+        sym_info = self.exchange_client.get_symbol_info(sym)
+        live_px = self._last_prices.get(sym, 0.0)
+        if live_px <= 0:
+            try:
+                live_px = await self.exchange_client.get_ticker_price(sym)
+            except Exception:
+                live_px = 0.0
+
+        ts = self._trend_states.get(sym, TrendState.flat(sym))
+
+        if self.app_config.exchange.market == "futures":
+            positions = await self.exchange_client.get_futures_positions(sym)
+            pos_row = next(
+                (p for p in positions if str(p.get("symbol", "")).upper() == sym),
+                None,
+            )
+            amt = float(pos_row.get("positionAmt", 0.0) or 0.0) if pos_row else 0.0
+            if abs(amt) <= 1e-12:
+                raise ValueError(f"{sym} 当前交易所无实盘持仓可平")
+
+            direction = "LONG" if amt > 0 else "SHORT"
+            close_side = "SELL" if amt > 0 else "BUY"
+            total_qty = abs(amt)
+            entry_px = float(pos_row.get("entryPrice", 0.0) or 0.0) or ts.entry_price
+            mark_px = float(pos_row.get("markPrice", 0.0) or 0.0) or live_px or entry_px
+
+            is_full = pct >= 99.9
+            close_qty = sym_info.floor_qty(total_qty if is_full else total_qty * (pct / 100.0))
+            rem_qty = sym_info.floor_qty(max(0.0, total_qty - close_qty))
+
+            # Dust protection: if leftover would be below exchange minNotional, promote to 100% full close
+            if not is_full and (rem_qty <= 0 or (mark_px > 0 and not sym_info.is_valid_order(mark_px, rem_qty))):
+                is_full = True
+                close_qty = sym_info.floor_qty(total_qty)
+                rem_qty = 0.0
+
+            if close_qty <= 0 or (
+                not is_full and mark_px > 0 and not sym_info.is_valid_order(mark_px, close_qty)
+            ):
+                raise ValueError(
+                    f"本次平仓数量 {close_qty} 金额低于交易所最小下单额 "
+                    f"(${float(sym_info.min_notional):.2f})，请提高平仓比例或选择 100% 全平"
+                )
+
+            # 1. Cancel existing trend_sl_* (and tp_* on full close) before closing to avoid stale-qty conflicts
+            try:
+                prefixes = ("trend_sl_", "tp_") if is_full else ("trend_sl_",)
+                await self.order_manager._cancel_orders_by_prefix(sym, prefixes)
+            except Exception as e:
+                logger.warning(f"Manual close: could not cancel old orders for {sym}: {e}")
+
+            # 2. Execute reduceOnly market close
+            cid = f"trend_manual_{uuid.uuid4().hex[:10]}"
+            resp = await self.exchange_client.place_order(
+                OrderRequest(
+                    symbol=sym,
+                    side=close_side,
+                    order_type="MARKET",
+                    quantity=close_qty,
+                    client_order_id=cid,
+                    reduce_only=True,
+                )
+            )
+            exec_qty = resp.executed_qty if resp.executed_qty > 0 else close_qty
+            avg_px = float((resp.raw_response or {}).get("avgPrice") or 0.0)
+            if avg_px <= 0 and resp.executed_qty > 0 and resp.cummulative_quote_qty > 0:
+                avg_px = resp.cummulative_quote_qty / resp.executed_qty
+            fill_px = avg_px if avg_px > 0 else (resp.price if resp.price > 0 else mark_px)
+            actual_rem = sym_info.floor_qty(max(0.0, total_qty - exec_qty))
+
+            if entry_px > 0 and fill_px > 0:
+                est_pnl = (
+                    (entry_px - fill_px) * exec_qty
+                    if direction == "SHORT"
+                    else (fill_px - entry_px) * exec_qty
+                )
+                est_pnl_pct = (
+                    (entry_px - fill_px) / entry_px * 100.0
+                    if direction == "SHORT"
+                    else (fill_px - entry_px) / entry_px * 100.0
+                )
+            else:
+                est_pnl, est_pnl_pct = 0.0, 0.0
+
+            new_sl_px = 0.0
+            if actual_rem <= 0 or (mark_px > 0 and not sym_info.is_valid_order(mark_px, actual_rem)):
+                # Full close
+                actual_rem = 0.0
+                self._trend_states[sym] = TrendState.flat(
+                    sym, last_stop_loss_time=ts.last_stop_loss_time
+                )
+                if direction == "LONG":
+                    await self.order_manager.reconcile_futures_stale_grid_fills(
+                        sym, open_long_qty=0.0, mark_price=fill_px
+                    )
+            else:
+                # Partial close -> update local qty & re-arm trend_sl_ for exact remaining qty
+                if ts.is_active:
+                    ts.position_size = actual_rem
+                    if direction == "SHORT":
+                        cands = [p for p in (ts.stop_loss_price, ts.trailing_stop_price) if p > 0]
+                        eff_sl = min(cands) if cands else 0.0
+                        if eff_sl <= fill_px:
+                            eff_sl = round(fill_px * 1.03, 8)
+                    else:
+                        eff_sl = max(ts.stop_loss_price, ts.trailing_stop_price)
+                        if eff_sl <= 0 or eff_sl >= fill_px:
+                            eff_sl = round(fill_px * 0.97, 8)
+                    new_sl_px = eff_sl
+                    try:
+                        await self.order_manager._place_trend_stop_order(
+                            symbol=sym,
+                            direction=direction,
+                            stop_price=new_sl_px,
+                            quantity=actual_rem,
+                            trade_id=getattr(self.order_manager, "_active_trend_trade_id", {}).get(sym, ""),
+                        )
+                    except Exception as e:
+                        logger.error(f"Manual partial close re-arm trend_sl_ failed for {sym}: {e}")
+                        new_sl_px = 0.0
+
+            self._open_orders_cache_ts = 0.0
+            try:
+                await self._get_equity_async()
+            except Exception:
+                pass
+
+            action_label = "全平" if actual_rem <= 0 else f"减仓 {pct:.0f}%"
+            sl_msg = f"\n- 剩余止损单已更新: `{actual_rem:.2f} @ {new_sl_px:.5f}`" if new_sl_px > 0 else ""
+            logger.warning(
+                f"WEB CONTROL [AUDIT]: Manual close {sym} {direction} ({action_label}): "
+                f"closed={exec_qty:.2f} @ {fill_px:.5f}, estPnL=${est_pnl:+.2f} ({est_pnl_pct:+.2f}%), "
+                f"remaining={actual_rem:.2f}, new_sl={new_sl_px:.5f}"
+            )
+            self.notifier.send_background(
+                title=f"Web 手动{action_label} · {sym} {direction}",
+                body=(
+                    f"- 平仓数量: `{exec_qty:.2f}` @ `{fill_px:.5f}`\n"
+                    f"- 估算盈亏: `{est_pnl:+.2f} USDT ({est_pnl_pct:+.2f}%)`\n"
+                    f"- 剩余持仓: `{actual_rem:.2f}`{sl_msg}\n"
+                    f"- 当前净值: `${self._cached_live_equity:.2f}`"
+                ),
+                level="SUCCESS" if est_pnl >= 0 else "WARN",
+            )
+            return {
+                "ok": True,
+                "symbol": sym,
+                "direction": direction,
+                "closed_qty": exec_qty,
+                "fill_price": fill_px,
+                "est_pnl_usd": round(est_pnl, 4),
+                "remaining_qty": actual_rem,
+                "new_stop_loss": new_sl_px,
+                "message": (
+                    f"已手动{action_label} {sym} {direction}：{exec_qty:.2f} @ {fill_px:.5f}"
+                    f"（估算 {est_pnl:+.2f} USDT），剩余 {actual_rem:.2f}"
+                    + (f"，止损单已同步为 {actual_rem:.2f}@{new_sl_px:.5f}" if new_sl_px > 0 else "（已空仓）")
+                ),
+            }
+
+        # --- Spot mode manual sell ---
+        balances = await self.exchange_client.get_balances()
+        base_bal = next((b for b in balances if b.asset == sym_info.base_asset), None)
+        total_avail = base_bal.total if base_bal else 0.0
+        if total_avail <= 0:
+            raise ValueError(f"{sym} 当前现货账户无可用 {sym_info.base_asset} 持仓可平")
+
+        is_full = pct >= 99.9
+        close_qty = sym_info.floor_qty(total_avail if is_full else total_avail * (pct / 100.0))
+        if close_qty <= 0 or (live_px > 0 and not sym_info.is_valid_order(live_px, close_qty)):
+            raise ValueError(f"卖出数量 {close_qty} 低于交易所最小下单额")
+
+        try:
+            prefixes = ("trend_sl_", "tp_") if is_full else ("trend_sl_",)
+            await self.order_manager._cancel_orders_by_prefix(sym, prefixes)
+        except Exception as e:
+            logger.warning(f"Manual spot close cancel orders failed: {e}")
+
+        cid = f"trend_manual_{uuid.uuid4().hex[:10]}"
+        resp = await self.exchange_client.place_order(
+            OrderRequest(
+                symbol=sym,
+                side="SELL",
+                order_type="MARKET",
+                quantity=close_qty,
+                client_order_id=cid,
+            )
+        )
+        exec_qty = resp.executed_qty if resp.executed_qty > 0 else close_qty
+        avg_px = float((resp.raw_response or {}).get("avgPrice") or 0.0)
+        if avg_px <= 0 and resp.executed_qty > 0 and resp.cummulative_quote_qty > 0:
+            avg_px = resp.cummulative_quote_qty / resp.executed_qty
+        fill_px = avg_px if avg_px > 0 else (resp.price if resp.price > 0 else live_px)
+        rem_qty = sym_info.floor_qty(max(0.0, total_avail - exec_qty))
+
+        if ts.is_active:
+            if is_full or rem_qty <= 0:
+                self._trend_states[sym] = TrendState.flat(
+                    sym, last_stop_loss_time=ts.last_stop_loss_time
+                )
+            else:
+                ts.position_size = min(ts.position_size, rem_qty)
+                eff_sl = max(ts.stop_loss_price, ts.trailing_stop_price)
+                if eff_sl > 0 and eff_sl < fill_px and ts.position_size > 0:
+                    try:
+                        await self.order_manager._place_trend_stop_order(
+                            symbol=sym, direction="LONG", stop_price=eff_sl, quantity=ts.position_size
+                        )
+                    except Exception:
+                        pass
+
+        self._open_orders_cache_ts = 0.0
+        logger.warning(f"WEB CONTROL [AUDIT]: Manual Spot SELL {sym} qty={exec_qty:.2f} @ {fill_px:.5f}")
+        return {
+            "ok": True,
+            "symbol": sym,
+            "direction": "LONG",
+            "closed_qty": exec_qty,
+            "fill_price": fill_px,
+            "remaining_qty": rem_qty,
+            "message": f"已手动卖出 {sym} {exec_qty:.2f} @ {fill_px:.5f}，剩余 {rem_qty:.2f}",
+        }
 
     async def _handle_web_params(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         """Validate and hot-apply safe strategy/risk parameters from the Web UI."""

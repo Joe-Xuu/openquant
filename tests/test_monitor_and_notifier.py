@@ -410,9 +410,10 @@ class TestMonitorWebServer:
                     assert d["count"] == 1
                     assert "sample error" in d["lines"][0]
 
-                # Read-only token MUST get HTTP 403 on ALL mutating endpoints
+                # Read-only token MUST get HTTP 403 on ALL mutating endpoints (including manual close)
                 for path, body in (
                     ("/api/control", {"action": "pause"}),
+                    ("/api/control", {"action": "close_position", "symbol": "DOGEUSDT", "pct": 50}),
                     ("/api/params", {"max_drawdown_pct": 12}),
                     ("/api/orders/cancel", {"cancel_all": True}),
                 ):
@@ -423,8 +424,20 @@ class TestMonitorWebServer:
                 async with sess.get(f"{base}/api/status", headers=admin_hdr) as r:
                     assert r.status == 200
                     assert (await r.json())["controls_enabled"] is True
+                async with sess.get(f"{base}/", headers=admin_hdr) as r:
+                    assert r.status == 200
+                    html = await r.text()
+                    assert "manualClosePosition" in html
+                    assert "手动平仓" in html
                 async with sess.post(f"{base}/api/control", json={"action": "pause"}, headers=admin_hdr) as r:
                     assert r.status == 200
+                async with sess.post(
+                    f"{base}/api/control",
+                    json={"action": "close_position", "symbol": "DOGEUSDT", "pct": 25},
+                    headers=admin_hdr,
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["action"] == "close_position"
         finally:
             await srv.stop()
 
