@@ -113,6 +113,7 @@ class FillEvent:
     commission: float
     commission_asset: str
     timestamp_sec: float
+    realized_pnl: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +184,7 @@ class OrderManager:
         self._counted_fills = BoundedDedupSet(max_size=2000)
         self._tp_attempted = BoundedDedupSet(max_size=2000)
         self._rebuy_attempted = BoundedDedupSet(max_size=2000)
+        self._trend_trade_ids = BoundedDedupSet(max_size=2000)
 
         # Tracked orders: internal_order_id -> TrackedOrder
         self._orders: Dict[str, TrackedOrder] = {}
@@ -1075,6 +1077,7 @@ class OrderManager:
             commission=float(payload.get("n", 0)),
             commission_asset=str(payload.get("N", "") or "").upper(),
             timestamp_sec=float(payload.get("T", msg.get("T", 0))) / 1000.0,
+            realized_pnl=float(payload.get("rp", 0.0) or 0.0),
         )
         await self._handle_fill_event(event)
 
@@ -1155,6 +1158,7 @@ class OrderManager:
                         commission=float(trade.get("commission", 0)),
                         commission_asset=str(trade.get("commissionAsset", "") or "").upper(),
                         timestamp_sec=float(trade.get("time", 0)) / 1000.0,
+                        realized_pnl=float(trade.get("realizedPnl", 0.0) or 0.0),
                     )
                     await self._handle_fill_event(event)
             except Exception as e:
@@ -1204,6 +1208,7 @@ class OrderManager:
             cid = event.client_order_id or (matched_order.client_order_id if matched_order else "")
             if cid.startswith("trend_sl_") and event.trade_id not in self._counted_fills:
                 self._counted_fills.add(event.trade_id)
+                self._trend_trade_ids.add(event.trade_id)
                 active_tid = self._active_trend_trade_id.pop(symbol, None)
                 if active_tid:
                     try:
@@ -1215,8 +1220,15 @@ class OrderManager:
                 logger.warning(f"Trend STOP-LOSS filled on exchange: {symbol} {event.qty} @ {event.price}")
                 return
 
-            # Skip grid automation for trend entry/exit fills
-            if cid.startswith("trend_"):
+            # Skip grid automation for trend entry/exit/manual fills (including REST replays without cid)
+            if cid.startswith("trend_") or event.trade_id in self._trend_trade_ids:
+                self._trend_trade_ids.add(event.trade_id)
+                return
+
+            # Futures guard: a BUY with non-zero realizedPnl is closing a SHORT, NEVER a Grid LONG buy!
+            is_futures = getattr(self._client, "market", "spot") == "futures"
+            if is_futures and event.side == "BUY" and abs(event.realized_pnl) > 1e-9:
+                self._trend_trade_ids.add(event.trade_id)
                 return
 
             # 3. Check after_grid gate
@@ -1226,6 +1238,13 @@ class OrderManager:
             )
             if not after_grid:
                 return
+
+            # Futures guard: if exchange holds NO open LONG position on a BUY fill,
+            # it was a SHORT cover (not a Grid LONG buy) -> never count or record in grid_fills.
+            if is_futures and event.side == "BUY" and event.trade_id not in self._counted_fills:
+                if await self._get_available_long_qty(symbol, sym_info) <= 0:
+                    self._trend_trade_ids.add(event.trade_id)
+                    return
 
             # 4. Consecutive buy circuit breaker (deduped by trade_id)
             if event.trade_id not in self._counted_fills:
@@ -1276,6 +1295,22 @@ class OrderManager:
         base_fee = event.commission if event.commission_asset == sym_info.base_asset else 0.0
         net_base_qty = max(0.0, event.qty - base_fee)
 
+        # CRITICAL: Check available long position BEFORE recording into grid_fills in Futures mode,
+        # so a SHORT-covering BUY (leaving 0 open LONG) can never create a phantom grid_fills lot!
+        try:
+            available = await self._get_available_long_qty(event.symbol, sym_info)
+            if is_futures and available <= 0:
+                logger.debug(
+                    f"Skipping grid_fills/TP for Futures BUY {event.trade_id}: "
+                    f"no open LONG position on exchange (likely SHORT cover)"
+                )
+                self._tp_attempted.add(tp_tag)
+                return
+            sell_qty = sym_info.floor_qty(min(available, net_base_qty))
+        except Exception:
+            available = net_base_qty
+            sell_qty = sym_info.floor_qty(net_base_qty)
+
         buy_time_str = (
             datetime.fromtimestamp(event.timestamp_sec, tz=timezone.utc).isoformat()
             if event.timestamp_sec
@@ -1299,15 +1334,9 @@ class OrderManager:
             self._tp_attempted.add(tp_tag)
             return
 
-        # CRITICAL: Cap sell_qty at min(available_long, net_base_qty), NEVER dump entire account!
-        try:
-            available = await self._get_available_long_qty(event.symbol, sym_info)
-            if available <= 0:
-                logger.debug(f"No available {sym_info.base_asset} long/free to place TP for {event.trade_id}")
-                return
-            sell_qty = sym_info.floor_qty(min(available, net_base_qty))
-        except Exception:
-            sell_qty = sym_info.floor_qty(net_base_qty)
+        if available <= 0:
+            logger.debug(f"No available {sym_info.base_asset} long/free to place TP for {event.trade_id}")
+            return
 
         if not sym_info.is_valid_order(tp_price, sell_qty):
             logger.debug(

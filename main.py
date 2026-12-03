@@ -236,6 +236,7 @@ class TradingSystem:
             mf_min_size_mult=trend_cfg.mf_min_size_mult,
             mf_max_size_mult=trend_cfg.mf_max_size_mult,
             stop_loss_cooldown_hours=trend_cfg.stop_loss_cooldown_hours,
+            trailing_stop_cooldown_hours=trend_cfg.trailing_stop_cooldown_hours,
             risk_per_trade_pct=trend_cfg.risk_per_trade_pct,
             min_adx=trend_cfg.min_adx,
             require_macd_confirm=trend_cfg.require_macd_confirm,
@@ -300,6 +301,7 @@ class TradingSystem:
             f"  Trend Engine: ContMF4={'ON' if trend_cfg.use_multifactor_entry else 'OFF'} "
             f"(floor={trend_cfg.mf_min_score:.2f}, size={trend_cfg.mf_min_size_mult:.2f}x..{trend_cfg.mf_max_size_mult:.2f}x) | "
             f"SL_cooldown={trend_cfg.stop_loss_cooldown_hours:.1f}h | "
+            f"Trail_cooldown={trend_cfg.trailing_stop_cooldown_hours:.1f}h | "
             f"S3_taper={trend_cfg.trailing_stop_taper_steps}"
         )
 
@@ -457,17 +459,37 @@ class TradingSystem:
                 pnl_pct = (fill_price - old_state.entry_price) / old_state.entry_price * 100.0
                 is_hard_sl = old_state.trailing_stop_price <= old_state.stop_loss_price
             self.risk_guard.register_trade_result(pnl_pct)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        is_trailing_exit = bool(old_state and old_state.is_active and not is_hard_sl)
         sl_ts = (
-            datetime.now(timezone.utc).isoformat()
+            now_iso
             if is_hard_sl
             else (old_state.last_stop_loss_time if old_state else None)
         )
-        self._trend_states[symbol] = TrendState.flat(symbol, last_stop_loss_time=sl_ts)
-        cd_note = (
-            f" (SL cooldown armed: {self.trend_strategy.stop_loss_cooldown_hours:.1f}h)"
-            if is_hard_sl and self.trend_strategy.stop_loss_cooldown_hours > 0
-            else ""
+        tr_ts = (
+            now_iso
+            if is_trailing_exit
+            else (old_state.last_trailing_exit_time if old_state else None)
         )
+        tr_dir = (
+            old_state.direction.value
+            if is_trailing_exit and old_state is not None
+            else (old_state.last_trailing_exit_direction if old_state else None)
+        )
+        self._trend_states[symbol] = TrendState.flat(
+            symbol,
+            last_stop_loss_time=sl_ts,
+            last_trailing_exit_time=tr_ts,
+            last_trailing_exit_direction=tr_dir,
+        )
+        cd_note = ""
+        if is_hard_sl and self.trend_strategy.stop_loss_cooldown_hours > 0:
+            cd_note = f" (SL cooldown armed: {self.trend_strategy.stop_loss_cooldown_hours:.1f}h)"
+        elif is_trailing_exit and self.trend_strategy.trailing_stop_cooldown_hours > 0:
+            cd_note = (
+                f" (trailing same-dir cooldown armed: "
+                f"{self.trend_strategy.trailing_stop_cooldown_hours:.1f}h {tr_dir})"
+            )
         logger.info(
             f"Trend state reset to FLAT for {symbol} after exchange stop-loss @ {fill_price}{cd_note}"
         )
@@ -501,6 +523,18 @@ class TradingSystem:
         now_dt = datetime.now(timezone.utc)
 
         for sym in self.app_config.trading.symbols:
+            p = pos_by_sym.get(sym.upper())
+            amt = float(p["quantity"]) if p else 0.0
+
+            # Self-heal any phantom pending grid_fills whenever exchange holds NO open LONG (flat or SHORT)
+            if amt <= 1e-12:
+                try:
+                    await self.order_manager.reconcile_futures_stale_grid_fills(
+                        sym, open_long_qty=0.0, mark_price=self._last_prices.get(sym, 0.0)
+                    )
+                except Exception:
+                    pass
+
             ts = self._trend_states.get(sym)
             if ts is None or not ts.is_active:
                 continue
@@ -516,8 +550,6 @@ class TradingSystem:
                 except ValueError:
                     pass
 
-            p = pos_by_sym.get(sym.upper())
-            amt = float(p["quantity"]) if p else 0.0
             is_short = ts.direction == TrendDirection.SHORT
             gone = (amt >= -1e-12) if is_short else (amt <= 1e-12)
 

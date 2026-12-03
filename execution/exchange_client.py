@@ -687,13 +687,43 @@ class ExchangeClient:
         start_time: Optional[int] = None,
         from_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Fetch recent account trades (fills) for a symbol (Spot myTrades / Futures userTrades)."""
-        params: Dict[str, Any] = {"symbol": symbol.upper(), "limit": limit}
+        """
+        Fetch recent account trades (fills) for a symbol (Spot myTrades / Futures userTrades).
+
+        Note: Binance Futures /fapi/v1/userTrades without startTime/fromId returns the
+        OLDEST `limit` trades within the 7-day window. When no cursor is given in Futures
+        mode, we fetch in batches up to the newest tail and return the latest `limit` fills.
+        """
+        endpoint = "/fapi/v1/userTrades" if self.market == "futures" else f"{self._api_prefix}/myTrades"
+        if self.market == "futures" and start_time is None and from_id is None:
+            want = max(1, int(limit))
+            batch_limit = max(want, 1000)
+            all_rows: List[Dict[str, Any]] = []
+            cursor_from_id: Optional[int] = None
+            for _ in range(5):  # safety cap: up to 5,000 fills in 7d window
+                params: Dict[str, Any] = {"symbol": symbol.upper(), "limit": batch_limit}
+                if cursor_from_id is not None:
+                    params["fromId"] = cursor_from_id
+                batch = await self._signed_request("GET", endpoint, params)
+                if not isinstance(batch, list) or not batch:
+                    break
+                all_rows.extend(batch)
+                if len(batch) < batch_limit:
+                    break
+                last_id = batch[-1].get("id")
+                if last_id is None:
+                    break
+                next_id = int(last_id) + 1
+                if cursor_from_id is not None and next_id <= cursor_from_id:
+                    break
+                cursor_from_id = next_id
+            return all_rows[-want:]
+
+        params = {"symbol": symbol.upper(), "limit": limit}
         if start_time is not None:
             params["startTime"] = start_time
         if from_id is not None:
             params["fromId"] = from_id
-        endpoint = "/fapi/v1/userTrades" if self.market == "futures" else f"{self._api_prefix}/myTrades"
         return await self._signed_request("GET", endpoint, params)
 
     # ------------------------------------------------------------------

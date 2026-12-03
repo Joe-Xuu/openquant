@@ -89,6 +89,7 @@
             "mf_min_size_mult": 0.50,
             "mf_max_size_mult": 1.20,
             "stop_loss_cooldown_hours": 6.0,
+            "trailing_stop_cooldown_hours": 2.0,
             "risk_per_trade_pct": 2.5,
             "min_adx": 20.0,
             "require_macd_confirm": true,

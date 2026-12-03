@@ -83,6 +83,8 @@ class TrendState:
     highest_price: float = 0.0  # Peak favorable price since entry (LONG Chandelier stop)
     lowest_price: float = 0.0   # Trough favorable price since entry (SHORT Chandelier stop)
     last_stop_loss_time: Optional[str] = None  # ISO timestamp of last hard stop-loss exit (cooldown)
+    last_trailing_exit_time: Optional[str] = None  # ISO timestamp of last trailing-stop exit
+    last_trailing_exit_direction: Optional[str] = None  # Direction ("LONG"/"SHORT") of last trailing exit
 
     @property
     def is_active(self) -> bool:
@@ -104,15 +106,25 @@ class TrendState:
             "highest_price": self.highest_price,
             "lowest_price": self.lowest_price,
             "last_stop_loss_time": self.last_stop_loss_time,
+            "last_trailing_exit_time": self.last_trailing_exit_time,
+            "last_trailing_exit_direction": self.last_trailing_exit_direction,
         }
 
     @classmethod
-    def flat(cls, symbol: str, last_stop_loss_time: Optional[str] = None) -> TrendState:
-        """Create a flat (no position) state for a symbol, optionally preserving SL cooldown."""
+    def flat(
+        cls,
+        symbol: str,
+        last_stop_loss_time: Optional[str] = None,
+        last_trailing_exit_time: Optional[str] = None,
+        last_trailing_exit_direction: Optional[str] = None,
+    ) -> TrendState:
+        """Create a flat (no position) state for a symbol, optionally preserving cooldowns."""
         return cls(
             symbol=symbol,
             direction=TrendDirection.FLAT,
             last_stop_loss_time=last_stop_loss_time,
+            last_trailing_exit_time=last_trailing_exit_time,
+            last_trailing_exit_direction=last_trailing_exit_direction,
         )
 
 
@@ -160,6 +172,7 @@ class TrendStrategy:
         mf_min_size_mult: float = 0.50,
         mf_max_size_mult: float = 1.20,
         stop_loss_cooldown_hours: float = 6.0,
+        trailing_stop_cooldown_hours: float = 2.0,
     ):
         self.ema_fast = ema_fast
         self.ema_slow = ema_slow
@@ -194,6 +207,7 @@ class TrendStrategy:
         self.mf_min_size_mult = mf_min_size_mult
         self.mf_max_size_mult = mf_max_size_mult
         self.stop_loss_cooldown_hours = stop_loss_cooldown_hours
+        self.trailing_stop_cooldown_hours = trailing_stop_cooldown_hours
 
     def compute_entry_conviction(
         self,
@@ -252,6 +266,31 @@ class TrendStrategy:
             return False
         elapsed = (now_dt - sl_dt).total_seconds()
         return 0.0 <= elapsed < (self.stop_loss_cooldown_hours * 3600.0)
+
+    def _is_in_trailing_cooldown(
+        self,
+        state: TrendState,
+        target_direction: TrendDirection,
+        current_time: Optional[str],
+    ) -> bool:
+        """
+        Block same-direction re-entry shortly after a trailing-stop exit so the
+        5m loop does not immediately chase back into a post-crash V-reversal
+        before fresh 1h candles settle. Opposite-direction reversals remain allowed.
+        """
+        if (
+            self.trailing_stop_cooldown_hours <= 0.0
+            or not state.last_trailing_exit_time
+            or state.last_trailing_exit_direction != target_direction.value
+        ):
+            return False
+        try:
+            tr_dt = _parse_iso_utc(state.last_trailing_exit_time)
+            now_dt = _parse_iso_utc(current_time) if current_time else datetime.now(timezone.utc)
+        except ValueError:
+            return False
+        elapsed = (now_dt - tr_dt).total_seconds()
+        return 0.0 <= elapsed < (self.trailing_stop_cooldown_hours * 3600.0)
 
     def _effective_trail_multiplier(
         self, state: TrendState, favorable_extreme: float, current_atr: float
@@ -328,8 +367,17 @@ class TrendStrategy:
         _entry_score = 0.85 if (ema_bullish == macd_bullish) else 0.70
 
         if not current_state.is_active:
-            # Post-stop-loss cooldown gate
+            # Post-stop-loss cooldown gate (hard SL: blocks both directions)
             if self._is_in_sl_cooldown(current_state.last_stop_loss_time, current_time):
+                return None
+            # Post-trailing-stop cooldown gate (same direction only; prevents 5m V-reversal chase)
+            if strong_bullish and self._is_in_trailing_cooldown(
+                current_state, TrendDirection.LONG, current_time
+            ):
+                return None
+            if strong_bearish and self._is_in_trailing_cooldown(
+                current_state, TrendDirection.SHORT, current_time
+            ):
                 return None
             # Quality gates for new entries
             if adx is not None and adx < self.min_adx:
@@ -678,7 +726,22 @@ class TrendStrategy:
                 if exit_reason == "stop_loss_hit"
                 else old_state.last_stop_loss_time
             )
-            return TrendState.flat(old_state.symbol, last_stop_loss_time=sl_ts)
+            tr_ts = (
+                fill_time
+                if exit_reason == "trailing_stop_hit"
+                else old_state.last_trailing_exit_time
+            )
+            tr_dir = (
+                old_state.direction.value
+                if exit_reason == "trailing_stop_hit" and old_state.is_active
+                else old_state.last_trailing_exit_direction
+            )
+            return TrendState.flat(
+                old_state.symbol,
+                last_stop_loss_time=sl_ts,
+                last_trailing_exit_time=tr_ts,
+                last_trailing_exit_direction=tr_dir,
+            )
 
         elif signal.action == SignalAction.MODIFY_POSITION:
             if signal.metadata.get("action_type") == "update_trailing_stop":
@@ -711,6 +774,8 @@ class TrendStrategy:
                     highest_price=new_high,
                     lowest_price=new_low,
                     last_stop_loss_time=old_state.last_stop_loss_time,
+                    last_trailing_exit_time=old_state.last_trailing_exit_time,
+                    last_trailing_exit_direction=old_state.last_trailing_exit_direction,
                 )
 
         return old_state

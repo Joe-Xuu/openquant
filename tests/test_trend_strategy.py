@@ -407,21 +407,50 @@ class TestContMF4EntryAndCooldown:
         )
         assert sig_ok is not None and sig_ok.action == SignalAction.START_TREND
 
-        # 2) Trailing stop hit at 10:00 UTC does NOT arm cooldown
+        # 2) Trailing stop hit at 10:00 UTC does NOT arm hard SL cooldown,
+        #    but DOES arm 2h same-direction trailing cooldown (opposite direction allowed!)
+        ts_short_ok = TrendStrategy(
+            stop_loss_cooldown_hours=6.0,
+            trailing_stop_cooldown_hours=2.0,
+            min_adx=20.0,
+            allow_short=True,
+        )
         tr_sig = (
             SignalBuilder(SignalAction.STOP_TREND, "DOGEUSDT", 1.0)
             .with_metadata("exit_reason", "trailing_stop_hit")
             .build()
         )
-        flat_after_tr = ts.update_state(active, tr_sig, 1.08, fill_time="2026-06-01T10:00:00+00:00")
+        flat_after_tr = ts_short_ok.update_state(active, tr_sig, 1.08, fill_time="2026-06-01T10:00:00+00:00")
         assert flat_after_tr.last_stop_loss_time is None
-        sig_immed = ts.evaluate(
+        assert flat_after_tr.last_trailing_exit_time == "2026-06-01T10:00:00+00:00"
+        assert flat_after_tr.last_trailing_exit_direction == "LONG"
+
+        # Same direction (LONG) 5m later is BLOCKED (prevents V-reversal floor/top chase)
+        sig_same_5m = ts_short_ok.evaluate(
             "DOGEUSDT", 1.08, 1.10, 1.05, 0.02, 0.02, flat_after_tr,
             capital=1000.0, adx=25.0, plus_di=40.0, minus_di=10.0,
             adx_slope=4.0, rel_vol_blend=2.0, choppiness=35.0,
             current_time="2026-06-01T10:05:00+00:00",
         )
-        assert sig_immed is not None and sig_immed.action == SignalAction.START_TREND
+        assert sig_same_5m is None
+
+        # Opposite direction (SHORT) 5m later IS allowed immediately
+        sig_opp_5m = ts_short_ok.evaluate(
+            "DOGEUSDT", 1.08, 1.05, 1.10, -0.02, 0.02, flat_after_tr,
+            capital=1000.0, adx=25.0, plus_di=10.0, minus_di=40.0,
+            adx_slope=4.0, rel_vol_blend=2.0, choppiness=35.0,
+            current_time="2026-06-01T10:05:00+00:00",
+        )
+        assert sig_opp_5m is not None and sig_opp_5m.metadata["direction"] == "SHORT"
+
+        # Same direction (LONG) after 2h elapsed IS allowed again
+        sig_same_2h = ts_short_ok.evaluate(
+            "DOGEUSDT", 1.08, 1.10, 1.05, 0.02, 0.02, flat_after_tr,
+            capital=1000.0, adx=25.0, plus_di=40.0, minus_di=10.0,
+            adx_slope=4.0, rel_vol_blend=2.0, choppiness=35.0,
+            current_time="2026-06-01T12:00:00+00:00",
+        )
+        assert sig_same_2h is not None and sig_same_2h.action == SignalAction.START_TREND
 
     def test_schema_validates_cont_mf4_settings(self):
         import pytest
@@ -435,10 +464,12 @@ class TestContMF4EntryAndCooldown:
         assert tf.mf_min_size_mult == 0.50
         assert tf.mf_max_size_mult == 1.20
         assert tf.stop_loss_cooldown_hours == 6.0
+        assert tf.trailing_stop_cooldown_hours == 2.0
 
         with pytest.raises(ValueError):
             TrendFollowingConfig(mf_min_score=0.80, mf_full_score=0.75)
         with pytest.raises(ValueError):
             TrendFollowingConfig(mf_min_size_mult=0.90, mf_max_size_mult=0.80)
+
 
 

@@ -121,6 +121,48 @@ class TestExchangeClientFixes:
         assert live.get_user_stream_ws_url("lk123") == "wss://fstream.binance.com/private/ws/lk123"
         assert test.get_user_stream_ws_url("lk123") == "wss://fstream.binancefuture.com/private/ws/lk123"
 
+    @pytest.mark.asyncio
+    async def test_futures_get_my_trades_returns_latest_tail_across_batches(self):
+        """
+        Regression: Binance Futures /fapi/v1/userTrades without startTime/fromId returns
+        the OLDEST N trades in the 7d window. get_my_trades(limit=30) must fetch up to the
+        newest tail and return the latest 30 fills (even across >1000 trades).
+        """
+        client = ExchangeClient(api_key="k", api_secret="s", testnet=True, market="futures")
+
+        # Case 1: 37 total trades in single batch -> limit=30 returns IDs 8..37
+        all_37 = [{"id": i, "time": 1000 + i} for i in range(1, 38)]
+
+        async def fake_req_single(method, endpoint, params=None):
+            assert endpoint == "/fapi/v1/userTrades"
+            lim = int((params or {}).get("limit", 50))
+            return all_37[:lim]
+
+        client._signed_request = fake_req_single
+        got = await client.get_my_trades("DOGEUSDT", limit=30)
+        assert len(got) == 30
+        assert [t["id"] for t in got] == list(range(8, 38))
+
+        # Case 2: 1025 total trades spanning 2 batches -> limit=30 returns IDs 996..1025
+        all_1025 = [{"id": i, "time": 1000 + i} for i in range(1, 1026)]
+        calls = []
+
+        async def fake_req_multi(method, endpoint, params=None):
+            p = dict(params or {})
+            calls.append(p)
+            fid = int(p.get("fromId", 1))
+            lim = int(p.get("limit", 1000))
+            subset = [t for t in all_1025 if t["id"] >= fid]
+            return subset[:lim]
+
+        client._signed_request = fake_req_multi
+        got2 = await client.get_my_trades("DOGEUSDT", limit=30)
+        assert len(calls) == 2
+        assert calls[1]["fromId"] == 1001
+        assert len(got2) == 30
+        assert [t["id"] for t in got2] == list(range(996, 1026))
+
+
 
 # ---------------------------------------------------------------------------
 # 2. MarketDataEngine: Binance 2026 /market WS URL builder
@@ -674,6 +716,8 @@ class TestTradingSystemFuturesIntegration:
         ts._on_trend_stop_filled("DOGEUSDT", fill_price=0.0550, fill_qty=1000.0)
         assert not ts._trend_states["DOGEUSDT"].is_active
         assert ts._trend_states["DOGEUSDT"].last_stop_loss_time is None
+        assert ts._trend_states["DOGEUSDT"].last_trailing_exit_time is not None
+        assert ts._trend_states["DOGEUSDT"].last_trailing_exit_direction == "SHORT"
 
     @pytest.mark.asyncio
     async def test_manual_close_futures_partial_resizes_sl(self):
@@ -1012,7 +1056,7 @@ class TestTradingSystemFuturesIntegration:
             return {"status": "CANCELED"}
 
         client.cancel_order = fake_cancel
-        mgr, _ = _build_futures_mgr(client)
+        mgr, grid_fills = _build_futures_mgr(client)
 
         ts = object.__new__(TradingSystem)
         ts.app_config = AppConfig.model_validate({
@@ -1046,6 +1090,13 @@ class TestTradingSystemFuturesIntegration:
         assert cancelled == []
 
         # Case 2: External partial reduction (> 30s old, exchange shows -15000 vs local 40000) -> sync qty
+        # Also verify phantom grid_fills row is auto-healed while exchange holds SHORT (no open LONG)
+        grid_fills["phantom_short_cover"] = {
+            "trade_id": "phantom_short_cover", "symbol": "DOGEUSDT", "exchange_order_id": "p1",
+            "buy_price": 0.0551, "buy_qty": 50847.0, "buy_time": "2026-12-03T13:48:52+00:00",
+            "sell_price": 0.0561, "sell_placed": False, "sell_filled": False,
+            "sell_order_id": None, "sell_client_order_id": None,
+        }
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
         ts._trend_states["DOGEUSDT"].entry_time = old_iso
         await ts._reconcile_futures_ghost_positions(live_pos=[{
@@ -1057,6 +1108,7 @@ class TestTradingSystemFuturesIntegration:
         }])
         assert ts._trend_states["DOGEUSDT"].is_active is True
         assert ts._trend_states["DOGEUSDT"].position_size == 15000.0
+        assert grid_fills["phantom_short_cover"]["sell_filled"] is True
         assert cancelled == []
 
         # Case 3: Exchange position gone (0) on > 30s old SHORT -> self-heal to FLAT & cancel stale trend_sl_
@@ -1064,6 +1116,68 @@ class TestTradingSystemFuturesIntegration:
         assert ts._trend_states["DOGEUSDT"].is_active is False
         assert len(cancelled) == 1
         assert ts._open_orders_cache_ts == 0.0
+
+    @pytest.mark.asyncio
+    async def test_futures_short_cover_buy_never_pollutes_grid_fills(self):
+        """
+        Regression for 2026-12-03 live incident:
+        A Futures SHORT stop-loss BUY (50,847 @ 0.0551, rp=+126.61) arrived via WS with
+        trend_sl_* cid, then 60s later REST /userTrades replayed the same trade_id WITHOUT
+        clientOrderId. Neither WS nor REST replay nor a breakeven cover when flat may write
+        into grid_fills or spawn a phantom grid_qty!
+        """
+        client = _FuturesMockClient(long_pos=0.0)
+        mgr, grid_fills = _build_futures_mgr(client)
+        now_ms = int(time.time() * 1000)
+
+        # 1) WS ORDER_TRADE_UPDATE for trend_sl_ SHORT cover BUY
+        await mgr._handle_user_stream_message({
+            "e": "ORDER_TRADE_UPDATE",
+            "T": now_ms,
+            "o": {
+                "s": "DOGEUSDT",
+                "c": "trend_sl_abc123",
+                "S": "BUY",
+                "x": "TRADE",
+                "t": 777001,
+                "i": 999001,
+                "L": "0.05510",
+                "l": "50847",
+                "n": "1.12",
+                "N": "USDT",
+                "T": now_ms,
+                "rp": "126.609",
+            },
+        })
+        # 2) REST reconcile replays the exact same trade WITHOUT clientOrderId
+        client._my_trades = [
+            {
+                "id": 777001, "orderId": 999001, "symbol": "DOGEUSDT",
+                "side": "BUY", "buyer": True, "price": "0.05510", "qty": "50847",
+                "realizedPnl": "126.609", "commission": "1.12", "commissionAsset": "USDT",
+                "time": now_ms,
+            },
+            # 3) Untracked REST-only SHORT cover with non-zero realizedPnl
+            {
+                "id": 777002, "orderId": 999002, "symbol": "DOGEUSDT",
+                "side": "BUY", "buyer": True, "price": "0.05600", "qty": "10000",
+                "realizedPnl": "-5.25", "commission": "0.22", "commissionAsset": "USDT",
+                "time": now_ms,
+            },
+            # 4) Breakeven SHORT cover (realizedPnl == 0) while exchange has NO open LONG (long_pos=0)
+            {
+                "id": 777003, "orderId": 999003, "symbol": "DOGEUSDT",
+                "side": "BUY", "buyer": True, "price": "0.05600", "qty": "5000",
+                "realizedPnl": "0", "commission": "0.11", "commissionAsset": "USDT",
+                "time": now_ms,
+            },
+        ]
+        await mgr.reconcile()
+
+        assert grid_fills == {}
+        assert client.placed_orders == []
+        assert mgr._consecutive_buys == 0
+
 
 
 

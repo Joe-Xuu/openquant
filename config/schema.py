@@ -127,6 +127,7 @@ class TrendFollowingConfig(BaseModel):
     mf_min_size_mult: float = Field(default=0.50, gt=0.0, le=1.0)
     mf_max_size_mult: float = Field(default=1.20, ge=0.5, le=2.0)
     stop_loss_cooldown_hours: float = Field(default=6.0, ge=0.0, le=72.0)
+    trailing_stop_cooldown_hours: float = Field(default=2.0, ge=0.0, le=72.0)
     risk_per_trade_pct: float = Field(default=2.5, gt=0.0, le=10.0)
     min_adx: float = Field(default=20.0, ge=0.0, le=100.0)
     require_macd_confirm: bool = True

@@ -84,7 +84,7 @@ def read_sanitized_log_tail(
         p for p in base.iterdir()
         if p.is_file() and (p.name == "trading_system.log" or p.name.startswith("trading_system.log."))
     ]
-    candidates.sort(key=lambda p: (p.stat().st_mtime, p.name))
+    candidates.sort(key=lambda p: (p.name == "trading_system.log", p.stat().st_mtime, p.name))
     selected = candidates[-max_files:]
 
     buf: deque[str] = deque(maxlen=max_lines)

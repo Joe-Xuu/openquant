@@ -104,6 +104,7 @@ class BacktestConfig:
     trend_mf_min_size_mult: float = 0.50
     trend_mf_max_size_mult: float = 1.20
     trend_sl_cooldown_hours: float = 6.0
+    trend_trail_cooldown_hours: float = 2.0
     trend_risk_pct: float = 2.5
     trend_min_adx: float = 20.0
     trend_require_macd: bool = True
@@ -353,6 +354,7 @@ class BacktestEngine:
             mf_min_size_mult=config.trend_mf_min_size_mult,
             mf_max_size_mult=config.trend_mf_max_size_mult,
             stop_loss_cooldown_hours=config.trend_sl_cooldown_hours,
+            trailing_stop_cooldown_hours=config.trend_trail_cooldown_hours,
             risk_per_trade_pct=config.trend_risk_pct,
             allow_short=config.allow_short,
             min_adx=config.trend_min_adx,
@@ -1098,7 +1100,22 @@ class BacktestEngine:
             if reason == "stop_loss_hit"
             else self._trend_state.last_stop_loss_time
         )
-        self._trend_state = TrendState.flat(self.cfg.symbol, last_stop_loss_time=sl_ts)
+        tr_ts = (
+            timestamp
+            if reason == "trailing_stop_hit"
+            else self._trend_state.last_trailing_exit_time
+        )
+        tr_dir = (
+            pos.direction
+            if reason == "trailing_stop_hit"
+            else self._trend_state.last_trailing_exit_direction
+        )
+        self._trend_state = TrendState.flat(
+            self.cfg.symbol,
+            last_stop_loss_time=sl_ts,
+            last_trailing_exit_time=tr_ts,
+            last_trailing_exit_direction=tr_dir,
+        )
 
     def _liquidate_grid_lots(self, price: float, timestamp: str, reason: str, mode: str) -> None:
         fill_px = price * (1.0 - self.cfg.slippage_decimal)
